@@ -26,8 +26,6 @@ jobs:
         with:
           ref: axle
           fetch-depth: 0
-          # GitHub lets the workflow's own token push no commit that changes a workflow file. If Jolt's do, this secret is needed: see AXLEPHYSICS.md.
-          token: ${{ secrets.AXLE_PUSH_TOKEN || github.token }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"

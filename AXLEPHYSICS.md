@@ -21,5 +21,5 @@ When a commit does not work, `axle` stops right before it and an issue names it.
 
 and close the issue. The next run goes on from there.
 
-GitHub does not let a workflow push changes to workflow files with its own token. If the push fails for that reason, add a fine-grained personal access token for this
-repository, with write access to contents and workflows, as the repository secret `AXLE_PUSH_TOKEN`.
+`.github/workflows` holds only our own workflow. Jolt's would run on every push here, and GitHub does not let a workflow push changes to workflow files.
+The weekly job leaves them out by itself; when you merge by hand, delete the ones git complains about: `git rm .github/workflows/<name>`.
