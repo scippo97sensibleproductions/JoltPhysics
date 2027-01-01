@@ -7,12 +7,12 @@
 #include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
 #include <Jolt/Physics/Collision/ObjectLayer.h>
 #include <Jolt/Physics/Collision/CollisionCollector.h>
+#include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Body/BodyID.h>
 #include <Jolt/Core/NonCopyable.h>
 
 JPH_NAMESPACE_BEGIN
 
-struct RRayCast;
 class BroadPhaseCastResult;
 class AABox;
 class OrientedBox;
@@ -33,6 +33,9 @@ public:
 
 	/// Cast a ray and add any hits to ioCollector
 	virtual void		CastRay(const RRayCast &inRay, RayCastBodyCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter = { }, const ObjectLayerFilter &inObjectLayerFilter = { }) const = 0;
+
+	/// AxlePhysics: the form that Jolt 5.7 had, for the C layer we build with (JoltPhysicsC 5.7.0). Goes when that calls the one above.
+	void						CastRay(const RayCast &inRay, RayCastBodyCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter = { }, const ObjectLayerFilter &inObjectLayerFilter = { }) const { CastRay(RRayCast(inRay), ioCollector, inBroadPhaseLayerFilter, inObjectLayerFilter); }
 
 	/// Get bodies intersecting with inBox and any hits to ioCollector
 	virtual void		CollideAABox(const AABox &inBox, CollideShapeBodyCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter = { }, const ObjectLayerFilter &inObjectLayerFilter = { }) const = 0;
