@@ -10,6 +10,38 @@
 
 JPH_NAMESPACE_BEGIN
 
+/// AxlePhysics: a shared mutex for many short reads and rare writes. All queries of all threads took the same mutex, and
+/// passing its cache line around cost more than a ray. Here each thread reads through its own shard; a writer takes them all.
+class ShardedSharedMutex : public NonCopyable
+{
+public:
+	inline void				lock_shared()										{ sShard(mShards).lock_shared(); }
+	inline void				unlock_shared()										{ sShard(mShards).unlock_shared(); }
+	inline void				lock()												{ for (Shard &s : mShards) s.mMutex.lock(); }
+	inline void				unlock()											{ for (Shard &s : mShards) s.mMutex.unlock(); }
+#ifdef JPH_ENABLE_ASSERTS
+	inline bool				is_locked()											{ return mShards[0].mMutex.is_locked(); }
+#endif // JPH_ENABLE_ASSERTS
+
+private:
+	static constexpr uint32	cNumShards = 32;
+
+	struct alignas(JPH_CACHE_LINE_SIZE) Shard
+	{
+		SharedMutex			mMutex;
+	};
+
+	/// The same thread always gets the same shard, so that it unlocks what it locked
+	static inline SharedMutex &sShard(Shard *inShards)
+	{
+		static atomic<uint32> sNextThread { 0 };
+		thread_local uint32 tShard = sNextThread.fetch_add(1, std::memory_order_relaxed) % cNumShards;
+		return inShards[tShard].mMutex;
+	}
+
+	Shard					mShards[cNumShards];
+};
+
 /// Fast SIMD based quad tree BroadPhase that is multithreading aware and tries to do a minimal amount of locking.
 class JPH_EXPORT BroadPhaseQuadTree final : public BroadPhase
 {
@@ -96,7 +128,7 @@ private:
 
 	/// We double buffer all trees so that we can query while building the next one and we destroy the old tree the next physics update.
 	/// This structure ensures that we wait for queries that are still using the old tree.
-	mutable SharedMutex		mQueryLocks[2];
+	mutable ShardedSharedMutex mQueryLocks[2];
 
 	/// This index indicates which lock is currently active, it alternates between 0 and 1
 	atomic<uint32>			mQueryLockIdx { 0 };
