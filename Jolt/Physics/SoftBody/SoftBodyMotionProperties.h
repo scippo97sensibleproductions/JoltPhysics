@@ -63,7 +63,9 @@ public:
 
 	/// Access to the state of rods
 	Quat								GetRodRotation(uint inIndex) const			{ return mRodStates[inIndex].mRotation; }
+	void								SetRodRotation(uint inIndex, QuatArg inR)	{ mRodStates[inIndex].mRotation = inR; }
 	Vec3								GetRodAngularVelocity(uint inIndex) const	{ return mRodStates[inIndex].mAngularVelocity; }
+	void								SetRodAngularVelocity(uint inIndex, Vec3Arg inW) { mRodStates[inIndex].mAngularVelocity = inW; }
 
 	/// Get the materials of the soft body
 	const PhysicsMaterialList &			GetMaterials() const						{ return mSettings->mMaterials; }
@@ -133,6 +135,7 @@ public:
 	void								RestoreState(StateRecorder &inStream);
 
 	/// Skin vertices to supplied joints, information is used by the skinned constraints.
+	/// Note that it is expected that you hard skin all the vertices the first time you call SkinVertices.
 	/// @param inCenterOfMassTransform Value of Body::GetCenterOfMassTransform().
 	/// @param inJointMatrices The joint matrices must be expressed relative to inCenterOfMassTransform.
 	/// @param inNumJoints Indicates how large the inJointMatrices array is (used only for validating out of bounds).

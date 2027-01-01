@@ -27,18 +27,13 @@ JPH_INLINE constexpr float RadiansToDegrees(float inV)
 /// Convert angle in radians to the range \f$[-\pi, \pi]\f$
 inline float CenterAngleAroundZero(float inV)
 {
+	// Bring the angle in the range (-2 PI, 2 PI)
+	inV = fmod(inV, 2.0f * JPH_PI);
+
 	if (inV < -JPH_PI)
-	{
-		do
-			inV += 2.0f * JPH_PI;
-		while (inV < -JPH_PI);
-	}
+		inV += 2.0f * JPH_PI;
 	else if (inV > JPH_PI)
-	{
-		do
-			inV -= 2.0f * JPH_PI;
-		while (inV > JPH_PI);
-	}
+		inV -= 2.0f * JPH_PI;
 	JPH_ASSERT(inV >= -JPH_PI && inV <= JPH_PI);
 	return inV;
 }
@@ -56,6 +51,13 @@ JPH_INLINE float DifferenceOfProducts(float inA, float inB, float inC, float inD
 #else
 	return inA * inB - inC * inD;
 #endif
+}
+
+/// Double precision version of DifferenceOfProducts
+JPH_INLINE double DifferenceOfProducts(double inA, double inB, double inC, double inD)
+{
+	// Doubles have enough accuracy for our purposes (function exists because we possibly use it in FindRoot)
+	return inA * inB - inC * inD;
 }
 
 /// Clamp a value between two values
@@ -78,7 +80,7 @@ JPH_INLINE float Sqrt(float inV)
 #ifdef JPH_USE_SSE
 	return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(inV)));
 #elif defined(JPH_USE_NEON)
-	return vget_lane_f32(vsqrt_f32(vdup_n_f32(inV)), 0);
+	return vget_lane_f32(vsqrt_f32(JPH_NEON_VDUP_N_F32(inV)), 0);
 #elif defined(JPH_CPU_RISCV)
 	float res;
 	asm("fsqrt.s %0, %1" : "=f"(res) : "f"(inV));
@@ -121,14 +123,14 @@ JPH_INLINE float MulRSqrtApproximate(float inA, float inB)
 
 #ifndef JPH_CROSS_PLATFORM_DETERMINISTIC
 	#if defined(JPH_USE_SSE) && !defined(JPH_PLATFORM_WASM)
-		// One Newton-Raphson step: y' = y * (1.5 - 0.5 * x * y^2)
+		// One Newton-Raphson step: y' = y * (1.5 - 0.5 * x * y^2), note that 0.5 * x can be denormal so we multiply by y^2 first
 		__m128 b = _mm_set_ss(inB);
 		__m128 rsqrtb = _mm_rsqrt_ss(b);
-		rsqrtb = _mm_mul_ss(rsqrtb, _mm_sub_ss(_mm_set_ss(1.5f), _mm_mul_ss(_mm_mul_ss(_mm_set_ss(0.5f), b), _mm_mul_ss(rsqrtb, rsqrtb))));
+		rsqrtb = _mm_mul_ss(rsqrtb, _mm_sub_ss(_mm_set_ss(1.5f), _mm_mul_ss(_mm_set_ss(0.5f), _mm_mul_ss(b, _mm_mul_ss(rsqrtb, rsqrtb)))));
 		return inA * _mm_cvtss_f32(rsqrtb);
 	#elif defined(JPH_USE_NEON)
 		// vrsqrts_f32 accuracy is less so two Newton-Raphson steps are needed
-		float32x2_t b = vdup_n_f32(inB);
+		float32x2_t b = JPH_NEON_VDUP_N_F32(inB);
 		float32x2_t rsqrtb = vrsqrte_f32(b);
 		rsqrtb = vmul_f32(rsqrtb, vrsqrts_f32(b, vmul_f32(rsqrtb, rsqrtb)));
 		rsqrtb = vmul_f32(rsqrtb, vrsqrts_f32(b, vmul_f32(rsqrtb, rsqrtb)));

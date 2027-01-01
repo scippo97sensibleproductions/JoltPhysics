@@ -177,6 +177,7 @@ private:
 			if (*control & cBucketUsed)
 				new (mData + index) KeyValue(inRHS.mData[index]);
 		mSize = inRHS.mSize;
+		mLoadLeft = inRHS.mLoadLeft;
 	}
 
 	/// Grow the table to a new size
@@ -754,6 +755,10 @@ public:
 	/// The std version takes a bucket count, but we just re-hash to the same size.
 	void					rehash(size_type)
 	{
+		// Nothing to do if nothing has been allocated yet
+		if (mMaxSize == 0)
+			return;
+
 		// Update the control value for all buckets
 		for (size_type i = 0; i < mMaxSize; ++i)
 		{

@@ -33,6 +33,8 @@ public:
 	using const_iterator = const T *;
 	using iterator = T *;
 
+	class crev_it;
+
 	/// An iterator that traverses the array in reverse order
 	class rev_it
 	{
@@ -63,9 +65,11 @@ public:
 
 		/// Access
 		T &					operator * () const				{ return *mValue; }
-		T &					operator -> () const			{ return *mValue; }
+		T *					operator -> () const			{ return mValue; }
 
 	private:
+		friend class crev_it;
+
 		T *					mValue;
 	};
 
@@ -93,15 +97,15 @@ public:
 		crev_it &			operator -- ()					{ ++mValue; return *this; }
 		crev_it				operator -- (int)				{ return crev_it(mValue++); }
 
-		crev_it				operator + (int inValue)		{ return crev_it(mValue - inValue); }
-		crev_it				operator - (int inValue)		{ return crev_it(mValue + inValue); }
+		crev_it				operator + (int inValue) const	{ return crev_it(mValue - inValue); }
+		crev_it				operator - (int inValue) const	{ return crev_it(mValue + inValue); }
 
 		crev_it &			operator += (int inValue)		{ mValue -= inValue; return *this; }
 		crev_it &			operator -= (int inValue)		{ mValue += inValue; return *this; }
 
 		/// Access
 		const T &			operator * () const				{ return *mValue; }
-		const T &			operator -> () const			{ return *mValue; }
+		const T *			operator -> () const			{ return mValue; }
 
 	private:
 		const T *			mValue;
@@ -194,7 +198,7 @@ public:
 	/// Resize array to new length and initialize all elements with inValue
 	inline void				resize(size_type inNewSize, const T &inValue)
 	{
-		JPH_ASSERT(&inValue < mElements || &inValue >= mElements + mSize, "Can't pass an element from the array to resize");
+		JPH_ASSERT(std::addressof(inValue) < mElements || std::addressof(inValue) >= mElements + mSize, "Can't pass an element from the array to resize");
 
 		destruct(inNewSize, mSize);
 		reserve(inNewSize);
@@ -250,7 +254,7 @@ public:
 		reserve(size_type(std::distance(inBegin, inEnd)));
 
 		for (Iterator element = inBegin; element != inEnd; ++element)
-			new (&mElements[mSize++]) T(*element);
+			new (mElements + mSize++) T(*element);
 	}
 
 	/// Replace the contents of this array with inList
@@ -260,7 +264,7 @@ public:
 		reserve(size_type(inList.size()));
 
 		for (const T &v : inList)
-			new (&mElements[mSize++]) T(v);
+			new (mElements + mSize++) T(v);
 	}
 
 	/// Default constructor
@@ -339,7 +343,7 @@ public:
 	/// Add element to the back of the array
 	inline void				push_back(const T &inValue)
 	{
-		JPH_ASSERT(&inValue < mElements || &inValue >= mElements + mSize, "Can't pass an element from the array to push_back");
+		JPH_ASSERT(std::addressof(inValue) < mElements || std::addressof(inValue) >= mElements + mSize, "Can't pass an element from the array to push_back");
 
 		grow();
 
@@ -349,6 +353,8 @@ public:
 
 	inline void				push_back(T &&inValue)
 	{
+		JPH_ASSERT(std::addressof(inValue) < mElements || std::addressof(inValue) >= mElements + mSize, "Can't pass an element from the array to push_back");
+
 		grow();
 
 		T *element = mElements + mSize++;
@@ -436,7 +442,7 @@ public:
 
 	void					insert(const_iterator inPos, const T &inValue)
 	{
-		JPH_ASSERT(&inValue < mElements || &inValue >= mElements + mSize, "Can't pass an element from the array to insert");
+		JPH_ASSERT(std::addressof(inValue) < mElements || std::addressof(inValue) >= mElements + mSize, "Can't pass an element from the array to insert");
 
 		// After grow() inPos may be invalid
 		size_type first_element = inPos - mElements;
@@ -467,11 +473,15 @@ public:
 	{
 		size_type p = size_type(inBegin - begin());
 		size_type n = size_type(inEnd - inBegin);
-		JPH_ASSERT(inEnd <= end());
-		destruct(p, p + n);
-		if (p + n < mSize)
-			move(mElements + p, mElements + p + n, mSize - p - n);
-		mSize -= n;
+		JPH_ASSERT(p <= mSize);
+		JPH_ASSERT(n <= mSize - p);
+		if (n > 0)
+		{
+			destruct(p, p + n);
+			if (p + n < mSize)
+				move(mElements + p, mElements + p + n, mSize - p - n);
+			mSize -= n;
+		}
 		return const_cast<iterator>(inBegin);
 	}
 

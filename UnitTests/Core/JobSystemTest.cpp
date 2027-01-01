@@ -153,4 +153,94 @@ TEST_SUITE("JobSystemTest")
 
 		system.DestroyBarrier(barrier);
 	}
+
+	// Tests that jobs that were executed by a barrier are freed when the barrier wait returns, even if no worker thread got to remove them from the queue. See issue #2231.
+	TEST_CASE("TestJobSystemBarrierFreesJobsWhenWorkersAreStalled")
+	{
+		static constexpr int cMaxJobs = 128;
+		static constexpr int cMaxBarriers = 10;
+		static constexpr int cNumIterations = 10;
+		static constexpr int cNumJobs = cMaxJobs - 1; // The job system reserves 1 job, see documentation
+
+		// Create a job system with a single worker thread that doesn't pick up any jobs until we tell it to
+		atomic<bool> release_worker = false;
+		JobSystemThreadPool system;
+		system.SetThreadInitFunction([&release_worker](int) {
+			while (!release_worker.load(std::memory_order_acquire))
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		});
+		system.Init(cMaxJobs, cMaxBarriers, 1);
+
+		JobSystem::Barrier *barrier = system.CreateBarrier();
+
+		atomic<uint32> counter = 0;
+		for (int iteration = 0; iteration < cNumIterations; ++iteration)
+		{
+			// Fill the job system with jobs, this will run out of jobs if the jobs of the previous iteration have not been freed
+			JobHandle handles[cNumJobs];
+			for (JobHandle &h : handles)
+				h = system.CreateJob("Job", Color::sRed, [&counter] { counter.fetch_add(1, std::memory_order_relaxed); });
+			barrier->AddJobs(handles, cNumJobs);
+
+			// The worker thread is stalled, so the main thread executes all jobs
+			system.WaitForJobs(barrier);
+		}
+
+		CHECK(counter.load(std::memory_order_relaxed) == cNumIterations * cNumJobs);
+
+		system.DestroyBarrier(barrier);
+
+		// Let the worker thread go so that the job system can shut down
+		release_worker.store(true, std::memory_order_release);
+	}
+
+#if !defined(JPH_CPU_WASM) || defined(__EMSCRIPTEN_PTHREADS__) // This test needs to be able to create a thread
+	TEST_CASE("TestJobSystemNoThreadsOutOfJobs")
+	{
+		// Create a job system without worker threads that can only have a single job
+		JobSystemThreadPool system(1, 1, 0);
+
+		// Allocate the only job
+		JobHandle handle1 = system.CreateJob("Job1", Color::sRed, [] { }, 1);
+
+		// The job system reports that it is out of jobs
+		ExpectTrace expect_trace("No jobs available", 1);
+
+		// Free the job from another thread when the job system has run out of jobs
+		thread t([&handle1, &expect_trace] {
+			while (expect_trace.GetNumReceived() == 0)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			handle1 = JobHandle();
+		});
+
+		// This needs to wait until the first job is freed
+		JobHandle handle2 = system.CreateJob("Job2", Color::sRed, [] { }, 1);
+		CHECK(handle2.IsValid());
+
+		t.join();
+		CHECK(!handle1.IsValid());
+	}
+#endif // !defined(JPH_CPU_WASM) || defined(__EMSCRIPTEN_PTHREADS__)
+
+#if !defined(JPH_CPU_WASM) || defined(__EMSCRIPTEN_PTHREADS__) // This test needs to be able to create a thread
+	TEST_CASE("TestJobSystemKeepHandleWhileChangingNumThreads")
+	{
+		JobSystemThreadPool system(16, 1, 1);
+
+		// Run a single job and keep a handle to it
+		JobSystem::Barrier *barrier = system.CreateBarrier();
+		JobHandle handle = system.CreateJob("Job", Color::sRed, [] { });
+		barrier->AddJob(handle);
+		system.WaitForJobs(barrier);
+		system.DestroyBarrier(barrier);
+		CHECK(handle.IsDone());
+
+		// Changing the number of threads should not destroy the job that we still have a handle to
+		system.SetNumThreads(2);
+		CHECK(handle.IsDone());
+
+		// Now the job should be destroyed (the destructor of the job system checks that all jobs have been freed exactly once)
+		handle = JobHandle();
+	}
+#endif // !defined(JPH_CPU_WASM) || defined(__EMSCRIPTEN_PTHREADS__)
 }

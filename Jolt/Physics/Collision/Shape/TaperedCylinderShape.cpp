@@ -51,6 +51,8 @@ ShapeSettings::ShapeResult TaperedCylinderShapeSettings::Create() const
 		{
 			// Convert to regular cylinder
 			CylinderShapeSettings settings(mHalfHeight, mTopRadius, mConvexRadius, mMaterial);
+			settings.SetDensity(mDensity);
+			settings.mUserData = mUserData;
 			shape = new CylinderShape(settings, mCachedResult);
 		}
 		else
@@ -75,7 +77,7 @@ TaperedCylinderShape::TaperedCylinderShape(const TaperedCylinderShapeSettings &i
 	ConvexShape(EShapeSubType::TaperedCylinder, inSettings, outResult),
 	mTopRadius(inSettings.mTopRadius),
 	mBottomRadius(inSettings.mBottomRadius),
-	mConvexRadius(min(inSettings.mConvexRadius, min(inSettings.mTopRadius, inSettings.mBottomRadius)))
+	mConvexRadius(min(inSettings.mConvexRadius, min(inSettings.mHalfHeight, min(inSettings.mTopRadius, inSettings.mBottomRadius))))
 {
 	if (mTopRadius < 0.0f)
 	{
@@ -89,15 +91,15 @@ TaperedCylinderShape::TaperedCylinderShape(const TaperedCylinderShapeSettings &i
 		return;
 	}
 
-	if (mConvexRadius < 0.0f)
-	{
-		outResult.SetError("Invalid convex radius");
-		return;
-	}
-
 	if (inSettings.mHalfHeight <= 0.0f)
 	{
 		outResult.SetError("Invalid height");
+		return;
+	}
+
+	if (mConvexRadius < 0.0f)
+	{
+		outResult.SetError("Invalid convex radius");
 		return;
 	}
 

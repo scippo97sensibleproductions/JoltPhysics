@@ -161,8 +161,8 @@ uint32 HeightFieldShapeSettings::CalculateBitsPerSampleForError(float inMaxError
 					float block_height = block_max_value - block_min_value;
 
 					// Loop over the block again
-					for (uint bx = x; bx < x + mBlockSize; ++bx)
-						for (uint by = y; by < y + mBlockSize; ++by)
+					for (uint bx = x; bx < min(x + mBlockSize, mSampleCount); ++bx)
+						for (uint by = y; by < min(y + mBlockSize, mSampleCount); ++by)
 						{
 							// Get the height
 							float height = mHeightSamples[by * mSampleCount + bx];
@@ -390,7 +390,7 @@ void HeightFieldShape::StoreMaterialIndices(const HeightFieldShapeSettings &inSe
 	uint in_count_min_1 = inSettings.mSampleCount - 1;
 	uint out_count_min_1 = mSampleCount - 1;
 
-	mNumBitsPerMaterialIndex = 32 - CountLeadingZeros(max((uint32)mMaterials.size(), inSettings.mMaterialsCapacity) - 1);
+	mNumBitsPerMaterialIndex = sGetNumBitsPerMaterialIndex(max((uint32)mMaterials.size(), inSettings.mMaterialsCapacity));
 	mMaterialIndices.resize(((Square(out_count_min_1) * mNumBitsPerMaterialIndex + 7) >> 3) + 1, 0); // Add 1 byte so we don't read out of bounds when reading an uint16
 
 	if (mMaterials.size() > 1)
@@ -438,7 +438,7 @@ HeightFieldShape::HeightFieldShape(const HeightFieldShapeSettings &inSettings, S
 	Shape(EShapeType::HeightField, EShapeSubType::HeightField, inSettings, outResult),
 	mOffset(inSettings.mOffset),
 	mScale(inSettings.mScale),
-	mSampleCount(((inSettings.mSampleCount + inSettings.mBlockSize - 1) / inSettings.mBlockSize) * inSettings.mBlockSize), // Round sample count to nearest block size
+	mSampleCount(inSettings.mBlockSize > 0? ((inSettings.mSampleCount + inSettings.mBlockSize - 1) / inSettings.mBlockSize) * inSettings.mBlockSize : 0), // Round sample count to nearest block size (block size is validated below)
 	mBlockSize(inSettings.mBlockSize),
 	mBitsPerSample(uint8(inSettings.mBitsPerSample))
 {
@@ -484,6 +484,20 @@ HeightFieldShape::HeightFieldShape(const HeightFieldShapeSettings &inSettings, S
 	if (GetSubShapeIDBitsRecursive() > SubShapeID::MaxBits)
 	{
 		outResult.SetError("HeightFieldShape: Size exceeds the amount of available sub shape ID bits!");
+		return;
+	}
+
+	// Check that we can address all bits in the height samples with a uint32
+	if (uint64(mSampleCount) * mSampleCount * mBitsPerSample > ~uint32(0))
+	{
+		outResult.SetError("HeightFieldShape: Size of the height samples exceeds 32 bits, use a lower sample count or less bits per sample!");
+		return;
+	}
+
+	// Check that we can address all bits in the material indices with a uint32
+	if (uint64(mSampleCount) * mSampleCount * sGetNumBitsPerMaterialIndex(max((uint32)mMaterials.size(), inSettings.mMaterialsCapacity)) > ~uint32(0))
+	{
+		outResult.SetError("HeightFieldShape: Size of the material indices exceeds 32 bits, use a lower sample count or less materials!");
 		return;
 	}
 
@@ -694,7 +708,7 @@ HeightFieldShape::HeightFieldShape(const HeightFieldShapeSettings &inSettings, S
 
 	// Quantize height samples
 	memset(mHeightSamples, 0, mHeightSamplesSize);
-	int sample = 0;
+	uint sample = 0;
 	for (uint y = 0; y < mSampleCount; ++y)
 		for (uint x = 0; x < mSampleCount; ++x)
 		{
@@ -764,8 +778,11 @@ Ref<HeightFieldShape> HeightFieldShape::Clone() const
 	clone->mMinSample = mMinSample;
 	clone->mMaxSample = mMaxSample;
 
-	clone->AllocateBuffers();
-	memcpy(clone->mRangeBlocks, mRangeBlocks, mRangeBlocksSize * sizeof(RangeBlock) + mHeightSamplesSize + mActiveEdgesSize); // Copy the entire buffer in 1 go
+	if (mRangeBlocks != nullptr) // Height field without collision has no buffers
+	{
+		clone->AllocateBuffers();
+		memcpy(clone->mRangeBlocks, mRangeBlocks, mRangeBlocksSize * sizeof(RangeBlock) + mHeightSamplesSize + mActiveEdgesSize); // Copy the entire buffer in 1 go
+	}
 
 	clone->mMaterials.reserve(mMaterials.capacity()); // Ensure we keep the capacity of the original
 	clone->mMaterials = mMaterials;
@@ -942,11 +959,10 @@ void HeightFieldShape::GetHeights(uint inX, uint inY, uint inSizeX, uint inSizeY
 	// Test if there are any samples
 	if (mHeightSamplesSize == 0)
 	{
-		// No samples, return the offset
-		float offset = mOffset.GetY();
+		// No samples means that there is no collision
 		for (uint y = 0; y < inSizeY; ++y, outHeights += inHeightsStride)
 			for (uint x = 0; x < inSizeX; ++x)
-				outHeights[x] = offset;
+				outHeights[x] = cNoCollisionValue;
 	}
 	else
 	{
@@ -1340,10 +1356,12 @@ bool HeightFieldShape::SetMaterials(uint inX, uint inY, uint inSizeX, uint inSiz
 
 	// Check if we need to resize the material indices array
 	uint count_min_1 = mSampleCount - 1;
-	uint32 new_bits_per_material_index = 32 - CountLeadingZeros((uint32)mMaterials.size() - 1);
+	uint32 new_bits_per_material_index = sGetNumBitsPerMaterialIndex((uint32)mMaterials.size());
 	JPH_ASSERT(mNumBitsPerMaterialIndex <= 8 && new_bits_per_material_index <= 8);
 	if (new_bits_per_material_index > mNumBitsPerMaterialIndex)
 	{
+		JPH_ASSERT(uint64(Square(count_min_1)) * new_bits_per_material_index <= ~uint32(0), "Size of the material indices exceeds 32 bits");
+
 		// Resize the material indices array
 		mMaterialIndices.resize(((Square(count_min_1) * new_bits_per_material_index + 7) >> 3) + 1, 0); // Add 1 byte so we don't read out of bounds when reading an uint16
 
@@ -2033,8 +2051,17 @@ public:
 				// Decode min/max height
 				JPH_ASSERT(offset < mShape->mRangeBlocksSize);
 				UVec4 block = UVec4::sLoadInt4Aligned(reinterpret_cast<const uint32 *>(&mShape->mRangeBlocks[offset]));
-				Vec4 bounds_miny = oy + sy * block.Expand4Uint16Lo().ToFloat();
-				Vec4 bounds_maxy = oy + sy * block.Expand4Uint16Hi().ToFloat();
+				Vec4 block_min = block.Expand4Uint16Lo().ToFloat();
+				Vec4 block_max = block.Expand4Uint16Hi().ToFloat();
+				Vec4 bounds_miny = oy + sy * block_min;
+				Vec4 bounds_maxy = oy + sy * block_max;
+
+				// A child without collision has an inside-out range (this includes the padding blocks beyond the edge of the height field
+				// that we get because the grid is built as if the number of blocks were a power of 2). On an (almost) flat height field
+				// sy is so small that oy + sy * block_min can round to oy, which makes the range look valid. Make sure the visitor rejects these children.
+				UVec4 inside_out = Vec4::sGreater(block_min, block_max);
+				bounds_miny = Vec4::sSelect(bounds_miny, Vec4::sReplicate(cLargeFloat), inside_out);
+				bounds_maxy = Vec4::sSelect(bounds_maxy, Vec4::sReplicate(-cLargeFloat), inside_out);
 
 				// Calculate size of one cell at this grid level
 				UVec4 internal_cell_size = UVec4::sReplicate(block_size << (max_level - level - 1)); // subtract 1 from level because we have an internal grid of 2x2
@@ -2448,8 +2475,11 @@ struct HeightFieldShape::HSGetTrianglesContext
 		return true;
 	}
 
-	int		VisitRangeBlock(Vec4Arg inBoundsMinX, Vec4Arg inBoundsMinY, Vec4Arg inBoundsMinZ, Vec4Arg inBoundsMaxX, Vec4Arg inBoundsMaxY, Vec4Arg inBoundsMaxZ, UVec4 &ioProperties, [[maybe_unused]] int inStackTop) const
+	int		VisitRangeBlock(Vec4Arg inBoundsMinX, Vec4Arg inBoundsMinY, Vec4Arg inBoundsMinZ, Vec4Arg inBoundsMaxX, Vec4Arg inBoundsMaxY, Vec4Arg inBoundsMaxZ, UVec4 &ioProperties, [[maybe_unused]] int inStackTop)
 	{
+		// Start counting triangles again
+		mCurrentTriangle = 0;
+
 		// Scale the bounding boxes of this node
 		Vec4 bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z;
 		AABox4Scale(mHeightFieldScale, inBoundsMinX, inBoundsMinY, inBoundsMinZ, inBoundsMaxX, inBoundsMaxY, inBoundsMaxZ, bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z);
@@ -2465,9 +2495,18 @@ struct HeightFieldShape::HSGetTrianglesContext
 
 	void	VisitTriangle(uint inX, uint inY, [[maybe_unused]] uint inTriangle, Vec3Arg inV0, Vec3Arg inV1, Vec3Arg inV2)
 	{
+		// Index of this triangle within the block that is being visited
+		int current_triangle = mCurrentTriangle++;
+
+		// When continuing an aborted walk, the walk restarts at the block that we aborted in. Skip the triangles of this block that we already returned.
+		if (current_triangle < mFirstTriangle)
+			return;
+		mFirstTriangle = 0;
+
 		// When the buffer is full and we cannot process the triangles, abort the height field walk. The next time GetTrianglesNext is called we will continue here.
 		if (mNumTrianglesFound + 1 > mMaxTrianglesRequested)
 		{
+			mFirstTriangle = current_triangle;
 			mShouldAbort = true;
 			return;
 		}
@@ -2503,6 +2542,8 @@ struct HeightFieldShape::HSGetTrianglesContext
 	Mat44						mLocalToWorld;
 	int							mMaxTrianglesRequested;
 	Float3 *					mTriangleVertices;
+	int							mCurrentTriangle = 0;		///< Index of the next triangle within the block that is being visited
+	int							mFirstTriangle = 0;			///< When continuing an aborted walk: index of the first triangle within the block that has not been returned yet
 	int							mNumTrianglesFound;
 	const PhysicsMaterial **	mMaterials;
 	bool						mShouldAbort;

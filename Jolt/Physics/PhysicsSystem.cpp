@@ -1377,8 +1377,10 @@ void PhysicsSystem::JobFinalizeIslands(PhysicsUpdateContext *ioContext)
 
 	// Prepare the large island splitter
 	if (mPhysicsSettings.mUseLargeIslandSplitter)
-		mLargeIslandSplitter.Prepare(mIslandBuilder, mBodyManager.GetNumActiveBodies(EBodyType::RigidBody), ioContext->mTempAllocator);
+	{
+		mLargeIslandSplitter.Prepare(mIslandBuilder, mBodyManager.GetNumActiveBodies(EBodyType::RigidBody), ioContext->GetMaxConcurrency(), ioContext->mTempAllocator);
 		mContactManager.PrepareWide(mLargeIslandSplitter.GetNumWideBlocks());
+	}
 }
 
 void PhysicsSystem::JobBodySetIslandIndex()
@@ -1415,7 +1417,6 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 	float warm_start_impulse_ratio = mPhysicsSettings.mConstraintWarmStart? (ioStep->mIsFirst? ioContext->mWarmStartImpulseRatio : 1.0f) : 0.0f;
 
 	bool check_islands = true, check_split_islands = mPhysicsSettings.mUseLargeIslandSplitter;
-	LargeIslandSplitter::Waiter waiter;
 	for (;;)
 	{
 		// First try to get work from large islands
@@ -1433,7 +1434,7 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 				#endif
 
 					// AxlePhysics: eight contacts at once where no two share a body
-					uint32 wide_block = contacts_begin < contacts_end && LargeIslandSplitter::sSwitch(2) == 0? mLargeIslandSplitter.GetWideBlock(split_island_index, contacts_begin) : uint32(-1);
+					uint32 wide_block = contacts_begin < contacts_end? mLargeIslandSplitter.GetWideBlock(split_island_index, contacts_begin) : uint32(-1);
 
 					if (first_iteration)
 					{
@@ -1468,12 +1469,23 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 							mContactManager.StoreAppliedImpulses(contacts_begin, contacts_end);
 					}
 
+					// When the final batch is done, we can call the contact point solved callbacks
+					if (final_batch)
+					{
+						uint on_contact_solved_callbacks = mLargeIslandSplitter.GetNumOnContactSolvedCallbacks(split_island_index);
+						if (on_contact_solved_callbacks > 0)
+						{
+							uint32 island_idx = mLargeIslandSplitter.GetIslandIndex(split_island_index);
+							uint32 *island_contacts_begin, *island_contacts_end;
+							if (mIslandBuilder.GetContactsInIsland(island_idx, island_contacts_begin, island_contacts_end))
+								mContactManager.ReportContactsSolved(island_contacts_begin, island_contacts_end, on_contact_solved_callbacks);
+						}
+					}
+
 				#ifdef JPH_TRACK_SIMULATION_STATS
 					uint64 num_ticks = GetProcessorTickCount() - start_tick;
 					mIslandBuilder.GetIslandStats(mLargeIslandSplitter.GetIslandIndex(split_island_index)).mVelocityConstraintTicks.fetch_add(num_ticks, memory_order_relaxed);
 				#endif
-
-					waiter.mIdle = 0;
 
 					// We processed work, loop again
 					continue;
@@ -1552,9 +1564,6 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 				mContactManager.WarmStartVelocityConstraints(contacts_begin, contacts_end, warm_start_impulse_ratio, steps_calculator);
 				steps_calculator.Finalize();
 
-				// Store the number of position steps for later
-				mIslandBuilder.SetNumPositionSteps(island_idx, steps_calculator.GetNumPositionSteps());
-
 				// Solve velocity constraints
 				for (uint velocity_step = 0; velocity_step < steps_calculator.GetNumVelocitySteps(); ++velocity_step)
 				{
@@ -1566,7 +1575,15 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 
 				// Save back the lambdas in the contact cache for the warm start of the next physics update
 				mContactManager.StoreAppliedImpulses(contacts_begin, contacts_end);
+
+				// Report the applied impulses
+				uint num_on_contact_solved = steps_calculator.GetNumOnContactSolvedCallbacks();
+				if (num_on_contact_solved > 0)
+					mContactManager.ReportContactsSolved(contacts_begin, contacts_end, num_on_contact_solved);
 			}
+
+			// Store the number of position steps for later
+			mIslandBuilder.SetNumPositionSteps(island_idx, steps_calculator.GetNumPositionSteps());
 
 		#ifdef JPH_TRACK_SIMULATION_STATS
 			uint64 num_ticks = GetProcessorTickCount() - start_tick;
@@ -1580,7 +1597,7 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 		else if (check_split_islands)
 		{
 			// If there are split islands, but we didn't do any work, give up a time slice
-			waiter.Wait();
+			std::this_thread::yield();
 		}
 		else
 		{
@@ -1733,7 +1750,7 @@ void PhysicsSystem::JobPostIntegrateVelocity(PhysicsUpdateContext *ioContext, Ph
 		{
 			JobHandle job = ioContext->mJobSystem->CreateJob("FindCCDContacts", cColorFindCCDContacts, [ioContext, ioStep]()
 			{
-				ioContext->mPhysicsSystem->JobFindCCDContacts(ioContext, ioStep);
+				ioContext->mPhysicsSystem->JobFindCCDContacts(ioStep);
 
 				ioStep->mResolveCCDContacts.RemoveDependency();
 				ioStep->mContactRemovedCallbacks.RemoveDependency();
@@ -1741,17 +1758,6 @@ void PhysicsSystem::JobPostIntegrateVelocity(PhysicsUpdateContext *ioContext, Ph
 			ioContext->mBarrier->AddJob(job);
 		}
 	}
-}
-
-// Helper function to calculate the motion of a body during this CCD step
-inline static Vec3 sCalculateBodyMotion(const Body &inBody, float inDeltaTime)
-{
-	// If the body is linear casting, the body has not yet moved so we need to calculate its motion
-	if (inBody.IsDynamic() && inBody.GetMotionProperties()->GetMotionQuality() == EMotionQuality::LinearCast)
-		return inDeltaTime * inBody.GetLinearVelocity();
-
-	// Body has already moved, so we don't need to correct for anything
-	return Vec3::sZero();
 }
 
 // Helper function that finds the CCD body corresponding to a body (if it exists)
@@ -1785,7 +1791,19 @@ inline static PhysicsUpdateContext::Step::CCDBody *sGetCCDBody(const Body &inBod
 	return ccd_body;
 }
 
-void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, PhysicsUpdateContext::Step *ioStep)
+// Helper function to calculate the motion that a body still needs to make during this CCD step
+inline static Vec3 sCalculateBodyMotion(const Body &inBody, PhysicsUpdateContext::Step *inStep)
+{
+	// Get the delta position from the CCD body
+	const PhysicsUpdateContext::Step::CCDBody *ccd_body = sGetCCDBody(inBody, inStep);
+	if (ccd_body != nullptr)
+		return ccd_body->mDeltaPosition;
+
+	// Body has already moved, is not a CCD body or moves too slow to do CCD
+	return Vec3::sZero();
+}
+
+void PhysicsSystem::JobFindCCDContacts(PhysicsUpdateContext::Step *ioStep)
 {
 #ifdef JPH_ENABLE_ASSERTS
 	// We only read positions, but the validate callback may read body positions and velocities
@@ -1832,13 +1850,13 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 		class CCDNarrowPhaseCollector : public CastShapeCollector
 		{
 		public:
-										CCDNarrowPhaseCollector(const BodyManager &inBodyManager, ContactConstraintManager &inContactConstraintManager, SoftBodyContactListener *inSoftBodyContactListener, CCDBody &inCCDBody, ShapeCastResult &inResult, float inDeltaTime) :
+										CCDNarrowPhaseCollector(const BodyManager &inBodyManager, ContactConstraintManager &inContactConstraintManager, SoftBodyContactListener *inSoftBodyContactListener, CCDBody &inCCDBody, ShapeCastResult &inResult, PhysicsUpdateContext::Step *inStep) :
 				mBodyManager(inBodyManager),
 				mContactConstraintManager(inContactConstraintManager),
 				mSoftBodyContactListener(inSoftBodyContactListener),
 				mCCDBody(inCCDBody),
 				mResult(inResult),
-				mDeltaTime(inDeltaTime)
+				mStep(inStep)
 			{
 			}
 
@@ -1860,7 +1878,12 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 					if (denominator > mCCDBody.mMaxPenetration) // Avoid dividing by zero, if extra hit fraction > 1 there's also no point in continuing
 					{
 						float fraction_plus_slop = fraction + mCCDBody.mMaxPenetration / denominator;
-						if (fraction_plus_slop < mCCDBody.mFractionPlusSlop)
+
+						// When two bodies are hit at exactly the same fraction, we take the one with the lowest body ID.
+						// The order in which the broad phase returns bodies depends on how its tree was built, so without this the result
+						// would depend on the order in which bodies were added to the physics system (e.g. after restoring a saved state).
+						if (fraction_plus_slop < mCCDBody.mFractionPlusSlop
+							|| (fraction_plus_slop == mCCDBody.mFractionPlusSlop && !mCCDBody.mBodyID2.IsInvalid() && inResult.mBodyID2 < mCCDBody.mBodyID2))
 						{
 							const Body &body2 = mBodyManager.GetBody(inResult.mBodyID2);
 
@@ -1922,13 +1945,14 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 							// This is the earliest hit so far, store it
 							mCCDBody.mContactNormal = normal;
 							mCCDBody.mBodyID2 = inResult.mBodyID2;
+							mCCDBody.mSubShapeID1 = inResult.mSubShapeID1;
 							mCCDBody.mSubShapeID2 = inResult.mSubShapeID2;
 							mCCDBody.mFraction = fraction;
 							mCCDBody.mFractionPlusSlop = fraction_plus_slop;
 							mResult = inResult;
 
 							// Result was assuming body 2 is not moving, but it is, so we need to correct for it
-							Vec3 movement2 = fraction * sCalculateBodyMotion(body2, mDeltaTime);
+							Vec3 movement2 = fraction * sCalculateBodyMotion(body2, mStep);
 							if (!movement2.IsNearZero())
 							{
 								mResult.mContactPointOn1 += movement2;
@@ -1955,28 +1979,26 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 			SoftBodyContactListener *	mSoftBodyContactListener;
 			CCDBody &					mCCDBody;
 			ShapeCastResult &			mResult;
-			float						mDeltaTime;
+			PhysicsUpdateContext::Step *mStep;
 		};
 
 		// Narrowphase collector
 		ShapeCastResult cast_shape_result;
-		CCDNarrowPhaseCollector np_collector(mBodyManager, mContactManager, mSoftBodyContactListener, ccd_body, cast_shape_result, ioContext->mStepDeltaTime);
+		CCDNarrowPhaseCollector np_collector(mBodyManager, mContactManager, mSoftBodyContactListener, ccd_body, cast_shape_result, ioStep);
 
 		// This collector wraps the narrowphase collector and collects the closest hit
 		class CCDBroadPhaseCollector : public CastShapeBodyCollector
 		{
 		public:
-										CCDBroadPhaseCollector(const CCDBody &inCCDBody, const Body &inBody1, const RShapeCast &inShapeCast, ShapeCastSettings &inShapeCastSettings, SimShapeFilterWrapper &inShapeFilter, CCDNarrowPhaseCollector &ioCollector, const BodyManager &inBodyManager, PhysicsUpdateContext::Step *inStep, float inDeltaTime) :
+										CCDBroadPhaseCollector(const CCDBody &inCCDBody, const Body &inBody1, const RShapeCast &inShapeCast, ShapeCastSettings &inShapeCastSettings, SimShapeFilterWrapper &inShapeFilter, CCDNarrowPhaseCollector &ioCollector, const BodyManager &inBodyManager, PhysicsUpdateContext::Step *inStep) :
 				mCCDBody(inCCDBody),
 				mBody1(inBody1),
-				mBody1Extent(inShapeCast.mShapeWorldBounds.GetExtent()),
 				mShapeCast(inShapeCast),
 				mShapeCastSettings(inShapeCastSettings),
 				mShapeFilter(inShapeFilter),
 				mCollector(ioCollector),
 				mBodyManager(inBodyManager),
-				mStep(inStep),
-				mDeltaTime(inDeltaTime)
+				mStep(inStep)
 			{
 			}
 
@@ -2003,17 +2025,18 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 					return;
 
 				// Get relative movement of these two bodies
-				Vec3 direction = mShapeCast.mDirection - sCalculateBodyMotion(body2, mDeltaTime);
+				Vec3 direction = mShapeCast.mDirection - sCalculateBodyMotion(body2, mStep);
 
 				// Test if the remaining movement is less than our movement threshold
 				if (direction.LengthSq() < mCCDBody.mLinearCastThresholdSq)
 					return;
 
-				// Get the bounds of 2, widen it by the extent of 1 and test a ray to see if it hits earlier than the current early out fraction
+				// Subtract the bounds of 1 from the bounds of 2 and test a ray from the origin to see if it hits earlier than the current early out fraction.
+				// We avoid calculating the center and extent of the bounds of 1 because far from the origin these are rounded, which can cause us to miss a body.
 				AABox bounds = body2.GetWorldSpaceBounds();
-				bounds.mMin -= mBody1Extent;
-				bounds.mMax += mBody1Extent;
-				float hit_fraction = RayAABox(mShapeCast.mShapeWorldBounds.GetCenter(), RayInvDirection(direction), bounds.mMin, bounds.mMax);
+				bounds.mMin -= mShapeCast.mShapeWorldBounds.mMax;
+				bounds.mMax -= mShapeCast.mShapeWorldBounds.mMin;
+				float hit_fraction = RayAABox(Vec3::sZero(), RayInvDirection(direction), bounds.mMin, bounds.mMax);
 				if (hit_fraction > GetPositiveEarlyOutFraction()) // If early out fraction <= 0, we have the possibility of finding a deeper hit so we need to clamp the early out fraction
 					return;
 
@@ -2039,14 +2062,12 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 
 			const CCDBody &				mCCDBody;
 			const Body &				mBody1;
-			Vec3						mBody1Extent;
 			RShapeCast					mShapeCast;
 			ShapeCastSettings &			mShapeCastSettings;
 			SimShapeFilterWrapper &		mShapeFilter;
 			CCDNarrowPhaseCollector &	mCollector;
 			const BodyManager &			mBodyManager;
 			PhysicsUpdateContext::Step *mStep;
-			float						mDeltaTime;
 		};
 
 		// Create shape filter
@@ -2058,7 +2079,7 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 
 		// Check if we collide with any other body. Note that we use the non-locking interface as we know the broadphase cannot be modified at this point.
 		RShapeCast shape_cast(body.GetShape(), Vec3::sOne(), body.GetCenterOfMassTransform(), ccd_body.mDeltaPosition);
-		CCDBroadPhaseCollector bp_collector(ccd_body, body, shape_cast, settings, shape_filter, np_collector, mBodyManager, ioStep, ioContext->mStepDeltaTime);
+		CCDBroadPhaseCollector bp_collector(ccd_body, body, shape_cast, settings, shape_filter, np_collector, mBodyManager, ioStep);
 		mBroadPhase->CastAABoxNoLock({ shape_cast.mShapeWorldBounds, shape_cast.mDirection }, bp_collector, broadphase_layer_filter, object_layer_filter);
 
 	#ifdef JPH_TRACK_SIMULATION_STATS
@@ -2118,8 +2139,40 @@ void PhysicsSystem::JobFindCCDContacts(const PhysicsUpdateContext *ioContext, Ph
 	sFinalizeContactAllocator(*ioStep, contact_allocator);
 }
 
+void PhysicsSystem::ReportCCDContactSolved(const Body &inBody1, const Body &inBody2, const PhysicsUpdateContext::Step::CCDBody &inCCDBody, Vec3Arg inR1PlusU, Vec3Arg inR2, float inNormalImpulse, Vec3Arg inFrictionImpulse) const
+{
+	ContactListener *listener = mContactManager.GetContactListener();
+	JPH_ASSERT(listener != nullptr); // Can only be requested from a contact listener callback
+
+	// Fill in the impulses, the normal points from the CCD body (inBody1) to the body that was hit (which receives the positive impulse)
+	SolvedContactManifold manifold;
+	manifold.mFrictionPoint = inCCDBody.mContactPointOn2; // The impulse is applied at a single point to both bodies
+	manifold.mWorldSpaceNormal = inCCDBody.mContactNormal;
+	manifold.mFrictionImpulse = inFrictionImpulse;
+	manifold.mAngularFrictionImpulse = 0.0f;
+	manifold.mLinearImpulse = inNormalImpulse * inCCDBody.mContactNormal + inFrictionImpulse;
+	manifold.mAngularImpulse1 = -inR1PlusU.Cross(manifold.mLinearImpulse);
+	manifold.mAngularImpulse2 = inR2.Cross(manifold.mLinearImpulse);
+	manifold.mSubShapeID1 = inCCDBody.mSubShapeID1;
+	manifold.mSubShapeID2 = inCCDBody.mSubShapeID2;
+	manifold.mRelativeContactPoints.push_back(Vec4(Vec3::sZero(), inNormalImpulse));
+
+	// Sort the bodies as in the other contact callbacks, flipping the directions so the impulses stay the same
+	if (inBody1.GetID() < inBody2.GetID())
+		listener->OnContactSolved(inBody1, inBody2, manifold);
+	else
+	{
+		manifold.mWorldSpaceNormal = -manifold.mWorldSpaceNormal;
+		manifold.mFrictionImpulse = -manifold.mFrictionImpulse;
+		manifold.mLinearImpulse = -manifold.mLinearImpulse;
+		std::swap(manifold.mAngularImpulse1, manifold.mAngularImpulse2);
+		std::swap(manifold.mSubShapeID1, manifold.mSubShapeID2);
+		listener->OnContactSolved(inBody2, inBody1, manifold);
+	}
+}
+
 template <EMotionType Type2>
-void PhysicsSystem::sSolveCCDContact(Body &ioBody1, float inInvM1, Mat44Arg inInvI1, Vec3Arg inR1PlusU, Body &ioBody2, Vec3Arg inR2, Vec3Arg inContactNormal, float inNormalVelocityBias, Vec3Arg inFrictionDirection, const ContactSettings &inContactSettings)
+void PhysicsSystem::sSolveCCDContact(Body &ioBody1, float inInvM1, Mat44Arg inInvI1, Vec3Arg inR1PlusU, Body &ioBody2, Vec3Arg inR2, Vec3Arg inContactNormal, float inNormalVelocityBias, Vec3Arg inFrictionDirection, const ContactSettings &inContactSettings, float &outNormalImpulse, Vec3 &outFrictionImpulse)
 {
 	MotionProperties *body_mp = ioBody1.GetMotionProperties();
 
@@ -2158,8 +2211,10 @@ void PhysicsSystem::sSolveCCDContact(Body &ioBody1, float inInvM1, Mat44Arg inIn
 	contact_constraint.SetTotalLambda(0.0f);
 	contact_constraint.CalculateConstraintProperties(inInvM1, inInvI1, inR1PlusU, inv_m2, inv_i2, inR2, inContactNormal, inNormalVelocityBias);
 	contact_constraint.SolveVelocityConstraint(linear_velocity1, angular_velocity1, linear_velocity2, angular_velocity2, inInvM1, inv_m2, inContactNormal, -FLT_MAX, FLT_MAX);
+	outNormalImpulse = contact_constraint.GetTotalLambda();
 
 	// Apply friction
+	outFrictionImpulse = Vec3::sZero();
 	if (inContactSettings.mCombinedFriction > 0.0f)
 	{
 		// Calculate friction direction by removing normal velocity from the relative velocity
@@ -2176,6 +2231,7 @@ void PhysicsSystem::sSolveCCDContact(Body &ioBody1, float inInvM1, Mat44Arg inIn
 			friction.SetTotalLambda(0.0f);
 			friction.CalculateConstraintProperties(inInvM1, inInvI1, inR1PlusU, inv_m2, inv_i2, inR2, friction_direction, 0.0f);
 			friction.SolveVelocityConstraint(linear_velocity1, angular_velocity1, linear_velocity2, angular_velocity2, inInvM1, inv_m2, friction_direction, -max_lambda_f, max_lambda_f);
+			outFrictionImpulse = friction.GetTotalLambda() * friction_direction;
 		}
 	}
 
@@ -2240,7 +2296,7 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 
 		for (uint i = 0; i < num_ccd_bodies; ++i)
 		{
-			const CCDBody *ccd_body = sorted_ccd_bodies[i];
+			CCDBody *ccd_body = sorted_ccd_bodies[i];
 			Body &body1 = mBodyManager.GetBody(ccd_body->mBodyID1);
 			MotionProperties *body_mp = body1.GetMotionProperties();
 
@@ -2283,7 +2339,13 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 					if (body2.IsRigidBody())
 					{
 						// Calculate contact point velocity for body 2
-						Vec3 r2 = Vec3(ccd_body->mContactPointOn2 - body2.GetCenterOfMassPosition());
+						// The contact point was calculated with body 2 at mFraction of its motion. If body 2 has a CCD body that has not been processed yet,
+						// it is still at its start position so we need to add this motion. If it has already been processed, mDeltaPosition is zero and we use its
+						// current position (which is approximately the position at the time of impact).
+						RVec3 com2 = body2.GetCenterOfMassPosition();
+						if (ccd_body2 != nullptr)
+							com2 += ccd_body->mFraction * ccd_body2->mDeltaPosition;
+						Vec3 r2 = Vec3(ccd_body->mContactPointOn2 - com2);
 						Vec3 v2 = body2.GetPointVelocityCOM(r2);
 
 						// Calculate relative contact velocity
@@ -2301,13 +2363,19 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 						Vec3 friction_direction = relative_velocity - normal_velocity * ccd_body->mContactNormal;
 
 						// Dispatch to the correct form
-						using DispatchFunc = void (*)(Body &, float, Mat44Arg, Vec3Arg, Body &, Vec3Arg, Vec3Arg, float, Vec3Arg, const ContactSettings &);
+						using DispatchFunc = void (*)(Body &, float, Mat44Arg, Vec3Arg, Body &, Vec3Arg, Vec3Arg, float, Vec3Arg, const ContactSettings &, float &, Vec3 &);
 						static const DispatchFunc table[3] = {
 							sSolveCCDContact<EMotionType::Static>,
 							sSolveCCDContact<EMotionType::Kinematic>,
 							sSolveCCDContact<EMotionType::Dynamic>
 						};
-						table[(int)body2.GetMotionType()](body1, inv_m1, inv_i1, r1_plus_u, body2, r2, ccd_body->mContactNormal, normal_velocity_bias, friction_direction, contact_settings);
+						float normal_impulse;
+						Vec3 friction_impulse;
+						table[(int)body2.GetMotionType()](body1, inv_m1, inv_i1, r1_plus_u, body2, r2, ccd_body->mContactNormal, normal_velocity_bias, friction_direction, contact_settings, normal_impulse, friction_impulse);
+
+						// Report the applied impulse if requested
+						if (contact_settings.mReportContactSolved)
+							ReportCCDContactSolved(body1, body2, *ccd_body, r1_plus_u, r2, normal_impulse, friction_impulse);
 					}
 					else
 					{
@@ -2411,6 +2479,9 @@ void PhysicsSystem::JobResolveCCDContacts(PhysicsUpdateContext *ioContext, Physi
 
 			// Update body position
 			body1.AddPositionStep(ccd_body->mDeltaPosition * ccd_body->mFractionPlusSlop);
+
+			// Mark that this body has moved, bodies that are processed after this body should use its updated position
+			ccd_body->mDeltaPosition = Vec3::sZero();
 		}
 
 		// Activate the requested bodies
@@ -2562,7 +2633,6 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 	BodiesToSleep bodies_to_sleep(mBodyManager, (BodyID *)JPH_STACK_ALLOC(BodiesToSleep::cBodiesToSleepSize * sizeof(BodyID)));
 
 	bool check_islands = true, check_split_islands = mPhysicsSettings.mUseLargeIslandSplitter;
-	LargeIslandSplitter::Waiter waiter;
 	for (;;)
 	{
 		// First try to get work from large islands
@@ -2584,7 +2654,7 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 					if (contacts_begin < contacts_end)
 					{
 						// The batches are the same as in JobSolveVelocityConstraints, so the blocks are too
-						uint32 wide_block = LargeIslandSplitter::sSwitch(2) == 0? mLargeIslandSplitter.GetWideBlock(split_island_index, contacts_begin) : uint32(-1);
+						uint32 wide_block = mLargeIslandSplitter.GetWideBlock(split_island_index, contacts_begin);
 						if (wide_block != uint32(-1))
 							mContactManager.SolvePositionsWide(contacts_begin, contacts_end, wide_block);
 						else
@@ -2603,8 +2673,6 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 					uint64 num_ticks = GetProcessorTickCount() - start_tick;
 					mIslandBuilder.GetIslandStats(mLargeIslandSplitter.GetIslandIndex(split_island_index)).mPositionConstraintTicks.fetch_add(num_ticks, memory_order_relaxed);
 				#endif
-
-					waiter.mIdle = 0;
 
 					// We processed work, loop again
 					continue;
@@ -2638,10 +2706,12 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 			mIslandBuilder.GetConstraintsInIsland(island_idx, constraints_begin, constraints_end);
 			mIslandBuilder.GetContactsInIsland(island_idx, contacts_begin, contacts_end);
 
-			// If this island is a large island, it will be picked up as a batch and we don't need to do anything here
+			// If this island is a large island, it will be picked up as a batch and we don't need to do anything here.
+			// If there are no position steps then there are no batches, so we still need to update the bounds and check sleeping below.
 			uint num_items = uint(constraints_end - constraints_begin) + uint(contacts_end - contacts_begin);
 			if (mPhysicsSettings.mUseLargeIslandSplitter
-				&& num_items >= LargeIslandSplitter::cLargeIslandTreshold)
+				&& num_items >= LargeIslandSplitter::cLargeIslandTreshold
+				&& mIslandBuilder.GetNumPositionSteps(island_idx) > 0)
 				continue;
 
 		#ifdef JPH_TRACK_SIMULATION_STATS
@@ -2680,7 +2750,7 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 		else if (check_split_islands)
 		{
 			// If there are split islands, but we didn't do any work, give up a time slice
-			waiter.Wait();
+			std::this_thread::yield();
 		}
 		else
 		{

@@ -132,6 +132,7 @@ struct alignas(32) ContactConstraintManager::WideContacts
 	uint32					write1, write2;										// Bit per lane: the body is dynamic, its velocity is written back
 	uint32					locked1, locked2;									// Bit per lane: the body is dynamic and some of its axes are locked
 	uint32					numPoints;											// Most contact points of any lane
+	uint32					report;												// Bit per lane: ContactListener::OnContactSolved wants the impulses, see sUnpackReported
 };
 
 /// Eight position constraints, one per lane. Filled by StoreWide from the manifold being read there.
@@ -271,6 +272,36 @@ void ContactConstraintManager::sPackWide(WideContacts &ioWide, uint inLane, Cont
 				ioWide.locked2 |= 1u << lane;
 		}
 	}
+}
+
+template <EMotionType Type1, EMotionType Type2>
+void ContactConstraintManager::sUnpackReported(const WideContacts &inWide, uint inLane, ContactConstraintBase &ioConstraint)
+{
+	ContactConstraint<Type1, Type2> &constraint = static_cast<ContactConstraint<Type1, Type2> &>(ioConstraint);
+	constraint.mFrictionConstraint1.mTotalLambda = inWide.f1.lambda[inLane];
+	constraint.mFrictionConstraint2.mTotalLambda = inWide.f2.lambda[inLane];
+	constraint.mAngularFrictionConstraint.mTotalLambda = inWide.ang.lambda[inLane];
+	for (uint32 p = 0; p < constraint.mNumContactPoints; ++p)
+		constraint.mContactPoints[p].mNonPenetrationConstraint.mTotalLambda = inWide.points[p].part.lambda[inLane];
+}
+
+void ContactConstraintManager::UnpackReported(const WideContacts &inWide, const uint32 *inBlockBegin) const
+{
+	using UnpackFunc = void (*)(const WideContacts &, uint, ContactConstraintBase &);
+	static const UnpackFunc table[3][3] = {
+		{ nullptr, nullptr, &sUnpackReported<EMotionType::Static, EMotionType::Dynamic> },
+		{ nullptr, nullptr, &sUnpackReported<EMotionType::Kinematic, EMotionType::Dynamic> },
+		{ &sUnpackReported<EMotionType::Dynamic, EMotionType::Static>,
+		  &sUnpackReported<EMotionType::Dynamic, EMotionType::Kinematic>,
+		  &sUnpackReported<EMotionType::Dynamic, EMotionType::Dynamic> }
+	};
+
+	for (uint32 lane = 0; lane < 8; ++lane)
+		if (inWide.report & (1u << lane))
+		{
+			ContactConstraintBase &constraint = *reinterpret_cast<ContactConstraintBase *>(mConstraints + inBlockBegin[lane]);
+			table[(int)constraint.mBody1->GetMotionType()][(int)constraint.mBody2->GetMotionType()](inWide, lane, constraint);
+		}
 }
 
 void ContactConstraintManager::WarmStartWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock, float inRatio)
@@ -503,6 +534,10 @@ void ContactConstraintManager::WarmStartWide(const uint32 *inBegin, const uint32
 			}
 		}
 
+		wide.report = 0;
+		for (uint32 lane = 0; lane < block_count; ++lane)
+			wide.report |= uint32(constraints[lane]->mReportContactSolved) << lane;
+
 		V3 v1, w1, v2, w2;
 		sLoadVelocities(wide.mp1, v1, w1);
 		sLoadVelocities(wide.mp2, v2, w2);
@@ -548,6 +583,9 @@ void ContactConstraintManager::WarmStartWide(const uint32 *inBegin, const uint32
 
 		for (uint32 p = 0; p < wide.numPoints; ++p)
 			warm_apply(wide.points[p].part, wide.n);
+
+		if (wide.report != 0)
+			UnpackReported(wide, inBegin + block_begin);
 
 		sStoreVelocities(wide.mp1, wide.write1, wide.locked1, v1, w1);
 		sStoreVelocities(wide.mp2, wide.write2, wide.locked2, v2, w2);
@@ -682,6 +720,10 @@ void ContactConstraintManager::SolveWide(const uint32 *inBegin, const uint32 *in
 			_mm256_store_ps(part.lambda, total);
 			sApplyPart(part, wide.n, d, invM1, invM2, v1, w1, v2, w2);
 		}
+
+		// Here and not in StoreWide: once the batch is marked as processed, another thread may report the contacts
+		if (wide.report != 0)
+			UnpackReported(wide, inBegin + b * 8);
 
 		sStoreVelocities(wide.mp1, wide.write1, wide.locked1, v1, w1);
 		sStoreVelocities(wide.mp2, wide.write2, wide.locked2, v2, w2);

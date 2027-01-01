@@ -1,21 +1,22 @@
 name: Determinism Check
 
 env:
-  CONVEX_VS_MESH_HASH: '0xdb728f7503c0fdca'
-  HIGH_SPEED_HASH: '0xaddc231070175f9d'
-  RAGDOLL_HASH: '0xb70bf87ccf581c27'
-  PYRAMID_HASH: '0x74c279c4288ddcb5'
-  CHARACTER_VIRTUAL_HASH: '0xdecf506b4c0601f8'
-  CONVEX_VS_MESH_HASH_DOUBLE: '0x3e8e5630188028cd'
-  HIGH_SPEED_HASH_DOUBLE: '0x72dd4fe13ce3cce'
-  RAGDOLL_HASH_DOUBLE: '0x13d41fb6f6178995'
-  PYRAMID_HASH_DOUBLE: '0xba90080736ae0ee0'
-  CHARACTER_VIRTUAL_HASH_DOUBLE: '0x6e10900f51ccd263'
+  CONVEX_VS_MESH_HASH: '0xb7e91c9033de6300'
+  HIGH_SPEED_HASH: '0xec4ac67a2ae1cb02'
+  RAGDOLL_HASH: '0xef7b84a17e444c65'
+  PYRAMID_HASH: '0x393698641b478d29'
+  CHARACTER_VIRTUAL_HASH: '0xf32f89985ee2bd80'
+  CONVEX_VS_MESH_HASH_DOUBLE: '0x6e375209dce29727'
+  HIGH_SPEED_HASH_DOUBLE: '0xc709e8b6ebaaa08f'
+  RAGDOLL_HASH_DOUBLE: '0x8840ae5cff0a8d9'
+  PYRAMID_HASH_DOUBLE: '0x8bc7889888e7ad1b'
+  CHARACTER_VIRTUAL_HASH_DOUBLE: '0x29959eb211cb7e43'
   EMSCRIPTEN_VERSION: 6.0.8
   NODE_VERSION: 24.x
   UBUNTU_CLANG_VERSION: 22
   UBUNTU_GCC_VERSION: 15
   SDE_VERSION: '10.8.0-2026-03-15'
+  VULKAN_VERSION: 1.4.363.1
 
 on:
   push:
@@ -234,6 +235,39 @@ jobs:
       working-directory: ${{github.workspace}}/Build/VS2026_CL_32BIT/Distribution
       run: ./PerformanceTest -q=Discrete -t=max -s=CharacterVirtual "-validate_hash=$env:CHARACTER_VIRTUAL_HASH"
 
+  msvc_cl_arm:
+    runs-on: windows-11-vs2026-arm
+    name: Visual Studio CL ARM Determinism Check
+
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v7
+    - name: Add msbuild to PATH
+      uses: microsoft/setup-msbuild@v3
+    - name: Configure CMake
+      working-directory: ${{github.workspace}}/Build
+      run: ./cmake_vs2026_cl_arm.bat -DCROSS_PLATFORM_DETERMINISTIC=ON -DTARGET_VIEWER=OFF -DTARGET_SAMPLES=OFF -DTARGET_HELLO_WORLD=OFF -DTARGET_UNIT_TESTS=ON -DTARGET_PERFORMANCE_TEST=ON
+    - name: Build
+      run: msbuild Build\VS2026_CL_ARM\JoltPhysics.slnx /property:Configuration=Distribution
+    - name: Unit Tests
+      working-directory: ${{github.workspace}}/Build/VS2026_CL_ARM/Distribution
+      run: ./UnitTests.exe
+    - name: Test ConvexVsMesh
+      working-directory: ${{github.workspace}}/Build/VS2026_CL_ARM/Distribution
+      run: ./PerformanceTest -q=LinearCast -t=max -s=ConvexVsMesh "-validate_hash=$env:CONVEX_VS_MESH_HASH"
+    - name: Test HighSpeed
+      working-directory: ${{github.workspace}}/Build/VS2026_CL_ARM/Distribution
+      run: ./PerformanceTest -q=LinearCast -t=max -s=HighSpeed "-validate_hash=$env:HIGH_SPEED_HASH"
+    - name: Test Ragdoll
+      working-directory: ${{github.workspace}}/Build/VS2026_CL_ARM/Distribution
+      run: ./PerformanceTest -q=LinearCast -t=max -s=Ragdoll "-validate_hash=$env:RAGDOLL_HASH"
+    - name: Test Pyramid
+      working-directory: ${{github.workspace}}/Build/VS2026_CL_ARM/Distribution
+      run: ./PerformanceTest -q=LinearCast -t=max -s=Pyramid "-validate_hash=$env:PYRAMID_HASH"
+    - name: Test CharacterVirtual
+      working-directory: ${{github.workspace}}/Build/VS2026_CL_ARM/Distribution
+      run: ./PerformanceTest -q=Discrete -t=max -s=CharacterVirtual "-validate_hash=$env:CHARACTER_VIRTUAL_HASH"
+
   macos:
     runs-on: macos-latest
     name: macOS Determinism Check
@@ -246,7 +280,10 @@ jobs:
     - name: Install Metal Toolchain
       run: xcodebuild -downloadComponent MetalToolchain
     - name: Install Vulkan SDK
-      run: ${{github.workspace}}/Build/macos_install_vulkan_sdk.sh ${VULKAN_SDK_INSTALL}
+      uses: ./.github/actions/install-vulkan-macos
+      with:
+        version: ${{env.VULKAN_VERSION}}
+        path: ${{env.VULKAN_SDK_INSTALL}}
     - name: Configure CMake
       working-directory: ${{github.workspace}}/Build
       run: |
@@ -287,7 +324,10 @@ jobs:
     - name: Install Metal Toolchain
       run: xcodebuild -downloadComponent MetalToolchain
     - name: Install Vulkan SDK
-      run: ${{github.workspace}}/Build/macos_install_vulkan_sdk.sh ${VULKAN_SDK_INSTALL}
+      uses: ./.github/actions/install-vulkan-macos
+      with:
+        version: ${{env.VULKAN_VERSION}}
+        path: ${{env.VULKAN_SDK_INSTALL}}
     - name: Configure CMake
       working-directory: ${{github.workspace}}/Build
       run: |
@@ -486,6 +526,38 @@ jobs:
   powerpcle_gcc:
     runs-on: ubuntu-26.04
     name: PowerPC Little Endian GCC Determinism Check
+    steps:
+    - name: Checkout Code
+      uses: actions/checkout@v7
+    - name: Update index
+      run: sudo apt-get update
+    - name: Install Cross Compiler
+      run: sudo apt-get install g++-${{env.UBUNTU_GCC_VERSION}}-powerpc64le-linux-gnu gcc-${{env.UBUNTU_GCC_VERSION}}-multilib g++-${{env.UBUNTU_GCC_VERSION}}-multilib qemu-user -y
+    - name: Configure CMake
+      working-directory: ${{github.workspace}}/Build
+      run: ./cmake_linux_clang_gcc.sh Distribution powerpc64le-linux-gnu-g++-${{env.UBUNTU_GCC_VERSION}} -DCROSS_COMPILE_ARM=ON -DCROSS_PLATFORM_DETERMINISTIC=ON -DCROSS_COMPILE_ARM_TARGET="" -DTARGET_VIEWER=OFF -DTARGET_SAMPLES=OFF -DTARGET_HELLO_WORLD=OFF -DTARGET_UNIT_TESTS=ON -DTARGET_PERFORMANCE_TEST=ON -DUSE_VSX=OFF
+    - name: Build
+      run: cmake --build ${{github.workspace}}/Build/Linux_Distribution -j $(nproc)
+    - name: Unit Tests
+      working-directory: ${{github.workspace}}/Build/Linux_Distribution
+      run: qemu-ppc64le -L /usr/powerpc64le-linux-gnu/ ./UnitTests
+    - name: Test ConvexVsMesh
+      working-directory: ${{github.workspace}}/Build/Linux_Distribution
+      run: qemu-ppc64le -L /usr/powerpc64le-linux-gnu/ ./PerformanceTest -q=LinearCast -t=max -s=ConvexVsMesh -validate_hash=${CONVEX_VS_MESH_HASH}
+    - name: Test HighSpeed
+      working-directory: ${{github.workspace}}/Build/Linux_Distribution
+      run: qemu-ppc64le -L /usr/powerpc64le-linux-gnu/ ./PerformanceTest -q=LinearCast -t=max -s=HighSpeed -validate_hash=${HIGH_SPEED_HASH}
+# This is really slow so disabled for the moment
+#    - name: Test Ragdoll
+#      working-directory: ${{github.workspace}}/Build/Linux_Distribution
+#      run: qemu-ppc64le -L /usr/powerpc64le-linux-gnu/ ./PerformanceTest -q=LinearCast -t=max -s=Ragdoll -validate_hash=${RAGDOLL_HASH}
+#    - name: Test Pyramid
+#      working-directory: ${{github.workspace}}/Build/Linux_Distribution
+#      run: qemu-ppc64le -L /usr/powerpc64le-linux-gnu/ ./PerformanceTest -q=LinearCast -t=max -s=Pyramid -validate_hash=${PYRAMID_HASH}
+
+  powerpcle_gcc_vsx:
+    runs-on: ubuntu-26.04
+    name: PowerPC Little Endian GCC VSX Determinism Check
     steps:
     - name: Checkout Code
       uses: actions/checkout@v7

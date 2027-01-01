@@ -79,13 +79,6 @@ int main(int argc, char** argv)
 	// Register allocation hook
 	RegisterDefaultAllocator();
 
-	// Helper function that creates the default scene
-#ifdef JPH_OBJECT_STREAM
-	auto create_ragdoll_scene = []{ return unique_ptr<PerformanceTestScene>(new RagdollScene(4, 10, 0.6f)); };
-#else
-	auto create_ragdoll_scene = []{ return unique_ptr<PerformanceTestScene>(new ConvexVsMeshScene); };
-#endif // JPH_OBJECT_STREAM
-
 	// Parse command line parameters
 	int specified_quality = -1;
 	int specified_threads = -1;
@@ -94,6 +87,7 @@ int main(int argc, char** argv)
 	bool enable_profiler = false;
 #ifdef JPH_DEBUG_RENDERER
 	bool enable_debug_renderer = false;
+	const char *debug_renderer_filename = nullptr;
 #endif // JPH_DEBUG_RENDERER
 	bool enable_per_frame_recording = false;
 	bool record_state = false;
@@ -108,16 +102,16 @@ int main(int argc, char** argv)
 		if (strncmp(arg, "-s=", 3) == 0)
 		{
 			// Parse scene
-			if (strcmp(arg + 3, "Ragdoll") == 0)
-				scene = create_ragdoll_scene();
-#ifdef JPH_OBJECT_STREAM
-			else if (strcmp(arg + 3, "RagdollSinglePile") == 0)
-				scene = unique_ptr<PerformanceTestScene>(new RagdollScene(1, 160, 0.4f));
-#endif // JPH_OBJECT_STREAM
-			else if (strcmp(arg + 3, "ConvexVsMesh") == 0)
+			if (strcmp(arg + 3, "ConvexVsMesh") == 0)
 				scene = unique_ptr<PerformanceTestScene>(new ConvexVsMeshScene);
 			else if (strcmp(arg + 3, "ConvexHullPile") == 0)
 				scene = unique_ptr<PerformanceTestScene>(new ConvexHullPileScene);
+#ifdef JPH_OBJECT_STREAM
+			else if (strcmp(arg + 3, "Ragdoll") == 0)
+				scene = unique_ptr<PerformanceTestScene>(new RagdollScene(4, 10, 0.6f));
+			else if (strcmp(arg + 3, "RagdollSinglePile") == 0)
+				scene = unique_ptr<PerformanceTestScene>(new RagdollScene(1, 160, 0.4f));
+#endif // JPH_OBJECT_STREAM
 			else if (strcmp(arg + 3, "Pyramid") == 0)
 				scene = unique_ptr<PerformanceTestScene>(new PyramidScene);
 			else if (strcmp(arg + 3, "LargeMesh") == 0)
@@ -175,6 +169,11 @@ int main(int argc, char** argv)
 		{
 			enable_debug_renderer = true;
 		}
+		else if (strncmp(arg, "-r=", 3) == 0)
+		{
+			enable_debug_renderer = true;
+			debug_renderer_filename = arg + 3;
+		}
 	#endif // JPH_DEBUG_RENDERER
 		else if (strcmp(arg, "-f") == 0)
 		{
@@ -201,13 +200,18 @@ int main(int argc, char** argv)
 		{
 			// Print usage
 			Trace("Usage:\n"
-				  "-s=<scene>: Select scene (Ragdoll, RagdollSinglePile, ConvexVsMesh, Pyramid)\n"
+				  "-s=<scene>: Select scene ("
+#ifdef JPH_OBJECT_STREAM
+				  "Ragdoll, RagdollSinglePile, "
+#endif // JPH_OBJECT_STREAM
+				  "ConvexVsMesh, ConvexHullPile, Pyramid, LargeMesh, CharacterVirtual, MaxBodies, HighSpeed)\n"
 				  "-i=<num physics steps>: Number of physics steps to simulate (default 500)\n"
 				  "-q=<quality>: Test only with specified quality (Discrete, LinearCast)\n"
 				  "-t=<num threads>: Test only with N threads (default is to iterate over 1 .. num hardware threads)\n"
 				  "-t=max: Test with the number of threads available on the system\n"
 				  "-p: Write out profiles\n"
 				  "-r: Record debug renderer output for JoltViewer\n"
+				  "-r=<filename>: Same as -r but overrides the name of the recording (every test writes to this file so use together with -q and -t)\n"
 				  "-f: Record per frame timings\n"
 				  "-no_sleep: Disable sleeping\n"
 				  "-rs: Record state\n"
@@ -229,7 +233,13 @@ int main(int argc, char** argv)
 
 	// If no scene was specified use the default scene
 	if (scene == nullptr)
-		scene = create_ragdoll_scene();
+	{
+	#ifdef JPH_OBJECT_STREAM
+		scene = unique_ptr<PerformanceTestScene>(new RagdollScene(4, 10, 0.6f));
+	#else
+		scene = unique_ptr<PerformanceTestScene>(new ConvexVsMeshScene);
+	#endif // JPH_OBJECT_STREAM
+	}
 
 	// Output scene we're running
 	Trace("Running scene: %s", scene->GetName());
@@ -349,9 +359,23 @@ int main(int argc, char** argv)
 
 			#ifdef JPH_DEBUG_RENDERER
 				// Open renderer output
+				Array<char> renderer_buffer; // Needs to be destructed after renderer_file
 				ofstream renderer_file;
 				if (enable_debug_renderer)
-					renderer_file.open(("performance_test_" + tag + ".jor").c_str(), ofstream::out | ofstream::binary | ofstream::trunc);
+				{
+					// Use a big buffer, the recorder does many small writes which is slow on some file systems (e.g. a Windows drive in WSL)
+					renderer_buffer.resize(1024 * 1024);
+					renderer_file.rdbuf()->pubsetbuf(renderer_buffer.data(), streamsize(renderer_buffer.size()));
+
+					String renderer_filename = debug_renderer_filename != nullptr? String(debug_renderer_filename) : "performance_test_" + tag + ".jor";
+					renderer_file.open(renderer_filename.c_str(), ofstream::out | ofstream::binary | ofstream::trunc);
+					if (!renderer_file.is_open())
+					{
+						Trace("Failed to open recording: %s", renderer_filename.c_str());
+						scene->StopTest(physics_system);
+						return 1;
+					}
+				}
 				StreamOutWrapper renderer_stream(renderer_file);
 				DebugRendererRecorder renderer(renderer_stream);
 			#endif // JPH_DEBUG_RENDERER

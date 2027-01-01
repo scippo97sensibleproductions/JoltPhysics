@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "UnitTestFramework.h"
+#include "NoAddressOf.h"
 
 #include <Jolt/Core/UnorderedMap.h>
 
@@ -125,5 +126,72 @@ TEST_SUITE("UnorderedMapTest")
 			CHECK(map.find(i)->second == ~i);
 
 		CHECK(map.find(10001) == map.end());
+	}
+
+	TEST_CASE("TestUnorderedMapInsertAfterCopy")
+	{
+		// 14 elements is the maximum amount that fits in a table with 16 buckets
+		UnorderedMap<int, int> map;
+		for (int i = 0; i < 14; ++i)
+			CHECK(map.try_emplace(i, ~i).second);
+		CHECK(map.bucket_count() == 16);
+
+		// Copy the map through both the copy constructor and the assignment operator
+		UnorderedMap<int, int> copies[] { map, { } };
+		copies[1] = map;
+
+		for (UnorderedMap<int, int> &copy : copies)
+		{
+			CHECK(copy.size() == 14);
+			CHECK(copy.bucket_count() == 16);
+
+			// Inserting in the copy should make it grow, if it doesn't then the table can fill up completely which results in infinite loops in find / insert
+			CHECK(copy.try_emplace(14, ~14).second);
+			CHECK(copy.bucket_count() == 32);
+			if (copy.bucket_count() != 32)
+				return;
+
+			for (int i = 15; i < 100; ++i)
+				CHECK(copy.try_emplace(i, ~i).second);
+			CHECK(copy.size() == 100);
+			for (int i = 0; i < 100; ++i)
+				CHECK(copy.find(i)->second == ~i);
+			CHECK(copy.find(100) == copy.end());
+		}
+
+		CHECK(map.size() == 14);
+	}
+
+	TEST_CASE("TestNoAddressOf")
+	{
+		// Insert enough elements to grow the table
+		UnorderedMap<NoAddressOf, NoAddressOf> map;
+		for (int i = 0; i < 100; ++i)
+		{
+			const NoAddressOf key(i);
+			if (i % 3 == 0)
+				CHECK(map.insert({ key, NoAddressOf(-i) }).second);
+			else if (i % 3 == 1)
+				CHECK(map.try_emplace(key, -i).second);
+			else
+				CHECK(map.try_emplace(NoAddressOf(i), -i).second);
+		}
+
+		// Remove half of the elements
+		for (int i = 0; i < 100; i += 2)
+			CHECK(map.erase(NoAddressOf(i)) == 1);
+		map.rehash(0);
+
+		// Copy the map and check the contents
+		UnorderedMap<NoAddressOf, NoAddressOf> map2(map);
+		CHECK(map2.size() == 50);
+		for (int i = 0; i < 100; ++i)
+		{
+			auto it = map2.find(NoAddressOf(i));
+			if (i % 2 == 0)
+				CHECK(it == map2.end());
+			else
+				CHECK(it->second.mValue == -i);
+		}
 	}
 }

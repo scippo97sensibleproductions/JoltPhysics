@@ -8,22 +8,32 @@ set(UNIT_TESTS_SRC_FILES
 	${UNIT_TESTS_ROOT}/Core/ArrayTest.cpp
 	${UNIT_TESTS_ROOT}/Core/BinaryHeapTest.cpp
 	${UNIT_TESTS_ROOT}/Core/FPFlushDenormalsTest.cpp
+	${UNIT_TESTS_ROOT}/Core/FixedSizeFreeListTest.cpp
 	${UNIT_TESTS_ROOT}/Core/HashCombineTest.cpp
 	${UNIT_TESTS_ROOT}/Core/InsertionSortTest.cpp
 	${UNIT_TESTS_ROOT}/Core/JobSystemTest.cpp
 	${UNIT_TESTS_ROOT}/Core/LinearCurveTest.cpp
+	${UNIT_TESTS_ROOT}/Core/LockFreeHashMapTest.cpp
+	${UNIT_TESTS_ROOT}/Core/NoAddressOf.h
+	${UNIT_TESTS_ROOT}/Core/ReferenceTest.cpp
+	${UNIT_TESTS_ROOT}/Core/ResultTest.cpp
 	${UNIT_TESTS_ROOT}/Core/ScopeExitTest.cpp
+	${UNIT_TESTS_ROOT}/Core/StaticArrayTest.cpp
 	${UNIT_TESTS_ROOT}/Core/STLLocalAllocatorTest.cpp
+	${UNIT_TESTS_ROOT}/Core/StreamUtilsTest.cpp
 	${UNIT_TESTS_ROOT}/Core/StringToolsTest.cpp
+	${UNIT_TESTS_ROOT}/Core/TempAllocatorTest.cpp
 	${UNIT_TESTS_ROOT}/Core/QuickSortTest.cpp
 	${UNIT_TESTS_ROOT}/Core/UnorderedSetTest.cpp
 	${UNIT_TESTS_ROOT}/Core/UnorderedMapTest.cpp
 	${UNIT_TESTS_ROOT}/doctest.h
+	${UNIT_TESTS_ROOT}/Geometry/ClipPolyTests.cpp
 	${UNIT_TESTS_ROOT}/Geometry/ClosestPointTests.cpp
 	${UNIT_TESTS_ROOT}/Geometry/ConvexHullBuilderTest.cpp
 	${UNIT_TESTS_ROOT}/Geometry/EllipseTest.cpp
 	${UNIT_TESTS_ROOT}/Geometry/EPATests.cpp
 	${UNIT_TESTS_ROOT}/Geometry/GJKTests.cpp
+	${UNIT_TESTS_ROOT}/Geometry/IndexifyTests.cpp
 	${UNIT_TESTS_ROOT}/Geometry/PlaneTests.cpp
 	${UNIT_TESTS_ROOT}/Geometry/RayAABoxTests.cpp
 	${UNIT_TESTS_ROOT}/Layers.h
@@ -34,6 +44,7 @@ set(UNIT_TESTS_SRC_FILES
 	${UNIT_TESTS_ROOT}/Math/DMat44Tests.cpp
 	${UNIT_TESTS_ROOT}/Math/DVec3Tests.cpp
 	${UNIT_TESTS_ROOT}/Math/EigenValueSymmetricTests.cpp
+	${UNIT_TESTS_ROOT}/Math/GaussianEliminationTests.cpp
 	${UNIT_TESTS_ROOT}/Math/HalfFloatTests.cpp
 	${UNIT_TESTS_ROOT}/Math/Mat44Tests.cpp
 	${UNIT_TESTS_ROOT}/Math/MathTests.cpp
@@ -46,6 +57,7 @@ set(UNIT_TESTS_SRC_FILES
 	${UNIT_TESTS_ROOT}/Math/VectorTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/ActiveEdgesTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/BroadPhaseTests.cpp
+	${UNIT_TESTS_ROOT}/Physics/CapsuleShapeTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/CastShapeTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/CharacterVirtualTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/CollideShapeTests.cpp
@@ -69,6 +81,8 @@ set(UNIT_TESTS_SRC_FILES
 	${UNIT_TESTS_ROOT}/Physics/PhysicsDeterminismTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/PhysicsStepListenerTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/PhysicsTests.cpp
+	${UNIT_TESTS_ROOT}/Physics/PulleyConstraintTests.cpp
+	${UNIT_TESTS_ROOT}/Physics/RackAndPinionConstraintTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/RagdollTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/RayShapeTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/SensorTests.cpp
@@ -78,6 +92,7 @@ set(UNIT_TESTS_SRC_FILES
 	${UNIT_TESTS_ROOT}/Physics/SliderConstraintTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/SoftBodyTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/SubShapeIDTest.cpp
+	${UNIT_TESTS_ROOT}/Physics/SwingTwistConstraintTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/TaperedCapsuleShapeTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/TaperedCylinderShapeTests.cpp
 	${UNIT_TESTS_ROOT}/Physics/TransformedShapeTests.cpp

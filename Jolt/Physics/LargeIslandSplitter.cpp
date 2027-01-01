@@ -12,44 +12,11 @@
 #include <Jolt/Core/Profiler.h>
 #include <Jolt/Core/TempAllocator.h>
 
-#include <cstdlib>
-#include <immintrin.h>
-
 //#define JPH_LARGE_ISLAND_SPLITTER_DEBUG
 
 JPH_NAMESPACE_BEGIN
 
-int LargeIslandSplitter::sSwitch(int inIndex)
-{
-	static const struct Values
-	{
-		Values()
-		{
-			const char *names[] = { "AXLE_SPIN", "AXLE_BATCHDIV", "AXLE_NOSIMD" };
-			for (int i = 0; i < 3; ++i)
-			{
-				const char *v = std::getenv(names[i]);
-				mValue[i] = v != nullptr? std::atoi(v) : 0;
-			}
-		}
-		int mValue[3];
-	} sValues;
-	return sValues.mValue[inIndex];
-}
-
-void LargeIslandSplitter::Waiter::Wait()
-{
-	if (mIdle < sSwitch(0))
-	{
-		++mIdle;
-		for (int i = 0; i < 4; ++i)
-			_mm_pause();
-	}
-	else
-		std::this_thread::yield();
-}
-
-LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 &outConstraintsBegin, uint32 &outConstraintsEnd, uint32 &outContactsBegin, uint32 &outContactsEnd, bool &outFirstIteration)
+LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 &outConstraintsBegin, uint32 &outConstraintsEnd, uint32 &outContactsBegin, uint32 &outContactsEnd, bool &outFirstIteration, uint inBatchSize)
 {
 	{
 		// First check if we can get a new batch (doing a read to avoid hammering an atomic with an atomic subtract)
@@ -85,7 +52,7 @@ LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 
 	}
 
 	// Then try to actually get the batch
-	uint64 status = mStatus.fetch_add(mBatchSize, memory_order_acquire);
+	uint64 status = mStatus.fetch_add(inBatchSize, memory_order_acquire);
 	int iteration = sGetIteration(status);
 	if (iteration >= mNumIterations)
 		return EStatus::AllBatchesDone;
@@ -120,7 +87,7 @@ LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 
 	if (item_begin >= num_items)
 		return EStatus::WaitingForBatch;
 
-	uint item_end = min(item_begin + mBatchSize, num_items);
+	uint item_end = min(item_begin + inBatchSize, num_items);
 	if (item_end >= num_constraints)
 	{
 		if (item_begin < num_constraints)
@@ -216,9 +183,12 @@ LargeIslandSplitter::~LargeIslandSplitter()
 	JPH_ASSERT(mSplitIslands == nullptr);
 }
 
-void LargeIslandSplitter::Prepare(const IslandBuilder &inIslandBuilder, uint32 inNumActiveBodies, TempAllocator *inTempAllocator)
+void LargeIslandSplitter::Prepare(const IslandBuilder &inIslandBuilder, uint32 inNumActiveBodies, uint inMaxConcurrency, TempAllocator *inTempAllocator)
 {
 	JPH_PROFILE_FUNCTION();
+
+	// With a single thread there is no need for small batches
+	mBatchSize = inMaxConcurrency > 1? cBatchSize : cSingleThreadBatchSize;
 
 	// Count the total number of constraints and contacts that we will be putting in splits
 	JPH_ASSERT(mNumSplitIslands == 0);
@@ -369,6 +339,8 @@ bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder 
 		uint split = AssignSplit(c->mActiveIndex1, c->mActiveIndex2);
 		num_contacts_in_split[split]++;
 		*cur_contact_split_idx++ = split;
+		if (c->mReportSolved)
+			ioStepsCalculator.MarkOnContactSolvedCallback();
 	}
 
 	// Assign the constraints to a split
@@ -393,8 +365,8 @@ bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder 
 	splits.mIslandIndex = inIslandIndex;
 	splits.mNumSplits = 0;
 	splits.mNumIterations = ioStepsCalculator.GetNumVelocitySteps() + 1; // Iteration 0 is used for warm starting
-	splits.mNumVelocitySteps = ioStepsCalculator.GetNumVelocitySteps();
 	splits.mNumPositionSteps = ioStepsCalculator.GetNumPositionSteps();
+	splits.mNumOnContactSolvedCallbacks = ioStepsCalculator.GetNumOnContactSolvedCallbacks();
 	splits.mItemsProcessed.store(0, memory_order_release);
 
 	// Allocate space to store the sorted constraint and contact indices per split
@@ -517,11 +489,6 @@ bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder 
 #endif // JPH_DEBUG
 #endif // JPH_ENABLE_ASSERTS
 
-	// AxlePhysics: larger batches for larger splits, so that the threads meet less often at the counters
-	splits.mBatchSize = cBatchSize;
-	if (sSwitch(1) > 0)
-		splits.mBatchSize = max(cBatchSize, AlignUp(island_size / (max(splits.mNumSplits, 1U) * uint(sSwitch(1))), cSplitAlignment)); // whole blocks of eight, see GetWideBlock
-
 	// Allow other threads to pick up this split island now
 	splits.StartFirstBatch();
 	return true;
@@ -536,7 +503,7 @@ LargeIslandSplitter::EStatus LargeIslandSplitter::FetchNextBatch(uint &outSplitI
 	// Loop over all split islands to find work
 	uint32 constraints_begin, constraints_end, contacts_begin, contacts_end;
 	for (Splits *s = mSplitIslands; s < mSplitIslands + num_splits_created; ++s)
-		switch (s->FetchNextBatch(constraints_begin, constraints_end, contacts_begin, contacts_end, outFirstIteration))
+		switch (s->FetchNextBatch(constraints_begin, constraints_end, contacts_begin, contacts_end, outFirstIteration, mBatchSize))
 		{
 		case EStatus::AllBatchesDone:
 			break;

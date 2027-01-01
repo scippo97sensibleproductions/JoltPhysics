@@ -169,6 +169,7 @@ public:
 		uint32					mOffset;									///< Where the constraint is in mConstraints
 		uint32					mActiveIndex1;								///< Body::GetIndexInActiveBodiesInternal, or Body::cInactiveIndex for a body that is not dynamic
 		uint32					mActiveIndex2;
+		uint32					mReportSolved;								///< If ContactListener::OnContactSolved should be called
 	};
 
 	/// Turn constraint indices into offsets, in a deterministic order. Returns the records in that same order, they stay valid until the end of the step.
@@ -192,9 +193,15 @@ public:
 	void						StoreWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock) const;
 	void						SolvePositionsWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock);	///< The same as SolvePositionConstraints, after StoreWide
 
+	/// Check if ContactListener::OnContactSolved should be called for a given constraint
+	inline bool					GetReportContactSolved(uint32 inConstraintOffset) const
+	{
+		return reinterpret_cast<const ContactConstraintBase *>(mConstraints + inConstraintOffset)->mReportContactSolved;
+	}
+
 	/// Apply last frame's impulses as an initial guess for this frame's impulses
-	template <class MotionPropertiesCallback>
-	void						WarmStartVelocityConstraints(const uint32 *inConstraintOffsetBegin, const uint32 *inConstraintOffsetEnd, float inWarmStartImpulseRatio, MotionPropertiesCallback &ioCallback);
+	template <class Callback>
+	void						WarmStartVelocityConstraints(const uint32 *inConstraintOffsetBegin, const uint32 *inConstraintOffsetEnd, float inWarmStartImpulseRatio, Callback &ioCallback);
 
 	/// Solve velocity constraints, when almost nothing changes this should only apply very small impulses
 	/// since we're warm starting with the total impulse applied in the last frame above.
@@ -230,6 +237,9 @@ public:
 
 	/// Save back the lambdas to the contact cache for the next warm start
 	void						StoreAppliedImpulses(const uint32 *inConstraintOffsetBegin, const uint32 *inConstraintOffsetEnd) const;
+
+	/// Calls ContactListener::OnContactSolved for the constraints in the requested range, stops after inNumToReport constraints have been reported
+	void						ReportContactsSolved(const uint32 *inConstraintOffsetBegin, const uint32 *inConstraintOffsetEnd, uint inNumToReport) const;
 
 	/// Solve position constraints.
 	/// This is using the approach described in 'Modeling and Solving Constraints' by Erin Catto presented at GDC 2007.
@@ -493,6 +503,7 @@ private:
 		float					mInvInertiaScale2;
 		uint32					mCachedManifoldHandle;
 		uint32					mNumContactPoints;
+		bool					mReportContactSolved;			///< If ContactListener::OnContactSolved should be called after solving (see ContactSettings::mReportContactSolved)
 	};
 
 	/// Contact constraint class, used for solving penetrations
@@ -558,6 +569,10 @@ private:
 	template <EMotionType Type1, EMotionType Type2>
 	static void					sStoreAppliedImpulses(ContactConstraintBase &ioConstraint, ManifoldCache &inManifoldCache);
 
+	/// Internal helper function to call ContactListener::OnContactSolved for a constraint.
+	template <EMotionType Type1, EMotionType Type2>
+	static void					sReportContactSolved(const ContactConstraintBase &inConstraint, const ManifoldCache &inManifoldCache, ContactListener *inContactListener);
+
 	/// Internal helper function to solve a single position constraint. Templated to the motion type to reduce the amount of branches and calculations.
 	template <EMotionType Type1, EMotionType Type2>
 	static bool					sSolvePositionConstraint(ContactConstraintBase &ioConstraint, Body &ioBody1, Body &ioBody2, const PhysicsSettings &inSettings, const ManifoldCache &inManifoldCache);
@@ -565,6 +580,9 @@ private:
 	// AxlePhysics: eight contacts solved at once, see ContactConstraintsWide.inl
 	template <EMotionType Type1, EMotionType Type2>
 	static void					sPackWide(WideContacts &ioWide, uint inLane, ContactConstraintBase &inConstraint);
+	template <EMotionType Type1, EMotionType Type2>
+	static void					sUnpackReported(const WideContacts &inWide, uint inLane, ContactConstraintBase &ioConstraint);
+	void						UnpackReported(const WideContacts &inWide, const uint32 *inBlockBegin) const;
 
 	WideContacts *				mWide = nullptr;
 	WidePositions *				mWidePositions = nullptr;

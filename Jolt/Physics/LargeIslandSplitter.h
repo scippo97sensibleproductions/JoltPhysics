@@ -32,16 +32,6 @@ private:
 public:
 	static constexpr uint	cNumSplits = sizeof(SplitMask) * 8;
 	static constexpr uint	cNonParallelSplitIdx = cNumSplits - 1;
-	/// AxlePhysics: experiment switches, read from the environment once. Zero is Jolt's own behaviour.
-	static int				sSwitch(int inIndex);
-
-	/// AxlePhysics: waiting for the next batch. The next batch is usually microseconds away, less than handing the core to the system and back.
-	struct Waiter
-	{
-		void				Wait();
-		int					mIdle = 0;
-	};
-
 	static constexpr uint	cLargeIslandTreshold = 128;							///< If the number of constraints + contacts in an island is larger than this, we will try to split the island
 
 	/// Status code for retrieving a batch
@@ -103,7 +93,7 @@ public:
 		}
 
 		/// Fetch the next batch to process
-		EStatus				FetchNextBatch(uint32 &outConstraintsBegin, uint32 &outConstraintsEnd, uint32 &outContactsBegin, uint32 &outContactsEnd, bool &outFirstIteration);
+		EStatus				FetchNextBatch(uint32 &outConstraintsBegin, uint32 &outConstraintsEnd, uint32 &outContactsBegin, uint32 &outContactsEnd, bool &outFirstIteration, uint inBatchSize);
 
 		/// Mark a batch as processed
 		void				MarkBatchProcessed(uint inNumProcessed, bool &outLastIteration, bool &outFinalBatch);
@@ -136,9 +126,8 @@ public:
 		uint32				mIslandIndex;										///< Index of the island that was split
 		uint				mNumSplits;											///< Number of splits that were created (excluding the non-parallel split)
 		int					mNumIterations;										///< Number of iterations to do
-		int					mNumVelocitySteps;									///< Number of velocity steps to do (cached for 2nd sub step)
 		int					mNumPositionSteps;									///< Number of position steps to do
-		uint				mBatchSize;											///< AxlePhysics: number of items in a batch, the same for all splits of the island
+		uint				mNumOnContactSolvedCallbacks;						///< How many contacts need an OnContactSolved callback
 		uint8				mPadding1[64];										///< AxlePhysics: every thread writes the two counters below, so each gets a cache line away from what they all read
 		atomic<uint64>		mStatus;											///< Status of the split, see EIterationStatus
 		uint8				mPadding2[64];
@@ -151,7 +140,7 @@ public:
 							~LargeIslandSplitter();
 
 	/// Prepare the island splitter by allocating memory
-	void					Prepare(const IslandBuilder &inIslandBuilder, uint32 inNumActiveBodies, TempAllocator *inTempAllocator);
+	void					Prepare(const IslandBuilder &inIslandBuilder, uint32 inNumActiveBodies, uint inMaxConcurrency, TempAllocator *inTempAllocator);
 
 	/// Assign two bodies to a split. Returns the split index.
 	uint					AssignSplit(const Body *inBody1, const Body *inBody2);
@@ -192,6 +181,13 @@ public:
 		return mSplitIslands[inSplitIslandIndex].mIslandIndex;
 	}
 
+	/// Get the number of OnContactSolved callbacks that need to be called for a particular split island index
+	inline uint				GetNumOnContactSolvedCallbacks(uint inSplitIslandIndex) const
+	{
+		JPH_ASSERT(inSplitIslandIndex < mNumSplitIslands);
+		return mSplitIslands[inSplitIslandIndex].mNumOnContactSolvedCallbacks;
+	}
+
 	/// Prepare the island splitter for iterating over the split islands again for position solving. Marks all batches as startable.
 	void					PrepareForSolvePositions();
 
@@ -203,8 +199,10 @@ private:
 	static constexpr uint	cSplitAlignment = 8;								///< AxlePhysics: splits start at a multiple of this, so that a position divided by it is a block of eight contacts
 	static constexpr uint	cSplitPadding = cNumSplits * 2 * cSplitAlignment;	///< AxlePhysics: room for that, per island
 	static constexpr uint	cBatchSize = 16;									///< Number of items to process in a constraint batch
+	static constexpr uint	cSingleThreadBatchSize = 1 << 16;					///< Number of items to process in a constraint batch when running on a single thread
 
 	uint32					mNumActiveBodies = 0;								///< Cached number of active bodies
+	uint					mBatchSize = cBatchSize;							///< Number of items to process in a constraint batch, set in Prepare
 
 	SplitMask *				mSplitMasks = nullptr;								///< Bits that indicate for each body in the BodyManager::mActiveBodies list which split they already belong to
 

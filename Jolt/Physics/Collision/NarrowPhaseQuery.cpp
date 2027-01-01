@@ -60,6 +60,9 @@ bool NarrowPhaseQuery::CastRay(const RRayCast &inRay, RayCastResult &ioHit, cons
 
 							// Update early out fraction based on narrow phase collector
 							UpdateEarlyOutFraction(mHit.mFraction);
+
+							// Remember that we found a hit (ioHit may have been initialized with an existing hit, so we can't use the fraction)
+							mHadHit = true;
 						}
 					}
 				}
@@ -70,12 +73,13 @@ bool NarrowPhaseQuery::CastRay(const RRayCast &inRay, RayCastResult &ioHit, cons
 		RayCastResult &				mHit;
 		const BodyLockInterface &	mBodyLockInterface;
 		const BodyFilter &			mBodyFilter;
+		bool						mHadHit = false;
 	};
 
-	// Do broadphase test, note that the broadphase uses floats so we drop precision here
+	// Do broadphase test
 	MyCollector collector(inRay, ioHit, *mBodyLockInterface, inBodyFilter);
-	mBroadPhaseQuery->CastRay(RayCast(inRay), collector, inBroadPhaseLayerFilter, inObjectLayerFilter);
-	return ioHit.mFraction <= 1.0f;
+	mBroadPhaseQuery->CastRay(inRay, collector, inBroadPhaseLayerFilter, inObjectLayerFilter);
+	return collector.mHadHit;
 }
 
 void NarrowPhaseQuery::CastRay(const RRayCast &inRay, const RayCastSettings &inRayCastSettings, CastRayCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter, const ObjectLayerFilter &inObjectLayerFilter, const BodyFilter &inBodyFilter, const ShapeFilter &inShapeFilter) const
@@ -143,9 +147,9 @@ void NarrowPhaseQuery::CastRay(const RRayCast &inRay, const RayCastSettings &inR
 		const ShapeFilter &			mShapeFilter;
 	};
 
-	// Do broadphase test, note that the broadphase uses floats so we drop precision here
+	// Do broadphase test
 	MyCollector collector(inRay, inRayCastSettings, ioCollector, *mBodyLockInterface, inBodyFilter, inShapeFilter);
-	mBroadPhaseQuery->CastRay(RayCast(inRay), collector, inBroadPhaseLayerFilter, inObjectLayerFilter);
+	mBroadPhaseQuery->CastRay(inRay, collector, inBroadPhaseLayerFilter, inObjectLayerFilter);
 }
 
 void NarrowPhaseQuery::CollidePoint(RVec3Arg inPoint, CollidePointCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter, const ObjectLayerFilter &inObjectLayerFilter, const BodyFilter &inBodyFilter, const ShapeFilter &inShapeFilter) const
@@ -209,9 +213,9 @@ void NarrowPhaseQuery::CollidePoint(RVec3Arg inPoint, CollidePointCollector &ioC
 		const ShapeFilter &				mShapeFilter;
 	};
 
-	// Do broadphase test (note: truncates double to single precision since the broadphase uses single precision)
+	// Do broadphase test
 	MyCollector collector(inPoint, ioCollector, *mBodyLockInterface, inBodyFilter, inShapeFilter);
-	mBroadPhaseQuery->CollidePoint(Vec3(inPoint), collector, inBroadPhaseLayerFilter, inObjectLayerFilter);
+	mBroadPhaseQuery->CollidePoint(inPoint, collector, inBroadPhaseLayerFilter, inObjectLayerFilter);
 }
 
 void NarrowPhaseQuery::CollideShape(const Shape *inShape, Vec3Arg inShapeScale, RMat44Arg inCenterOfMassTransform, const CollideShapeSettings &inCollideShapeSettings, RVec3Arg inBaseOffset, CollideShapeCollector &ioCollector, const BroadPhaseLayerFilter &inBroadPhaseLayerFilter, const ObjectLayerFilter &inObjectLayerFilter, const BodyFilter &inBodyFilter, const ShapeFilter &inShapeFilter) const
@@ -376,7 +380,13 @@ void NarrowPhaseQuery::CastShape(const RShapeCast &inShapeCast, const ShapeCastS
 
 	// Calculate bounds for shape and expand by extra convex radius
 	AABox bounds = inShapeCast.mShapeWorldBounds;
+#ifdef JPH_DOUBLE_PRECISION
+	// Expand in double precision so that the resulting bounds are rounded outwards
+	DVec3 extra_convex_radius = DVec3::sReplicate(double(inShapeCastSettings.mExtraConvexRadius));
+	bounds = AABox(DVec3(bounds.mMin) - extra_convex_radius, DVec3(bounds.mMax) + extra_convex_radius);
+#else
 	bounds.ExpandBy(Vec3::sReplicate(inShapeCastSettings.mExtraConvexRadius));
+#endif
 
 	// Do broadphase test
 	MyCollector collector(inShapeCast, inShapeCastSettings, inBaseOffset, ioCollector, *mBodyLockInterface, inBodyFilter, inShapeFilter);

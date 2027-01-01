@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "UnitTestFramework.h"
+#include "PhysicsTestContext.h"
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -416,6 +417,16 @@ TEST_SUITE("RayShapeTests")
 		TestRayHelper(shape, Vec3(-2, 0, 0), Vec3(2, 0, 0));
 		TestRayHelper(shape, Vec3(0, -2, 0), Vec3(0, 2, 0));
 		TestRayHelper(shape, Vec3(0, 0, -2), Vec3(0, 0, 2));
+
+		// A tangent ray hits the sphere only once, even when collecting back faces.
+		RayCastSettings settings;
+		settings.mTreatConvexAsSolid = false;
+		settings.mBackFaceModeConvex = EBackFaceMode::CollideWithBackFaces;
+		AllHitCollisionCollector<CastRayCollector> collector;
+		shape->CastRay({ Vec3(-4, 2, 0), Vec3(8, 0, 0) }, settings, SubShapeIDCreator(), collector);
+		CHECK(collector.mHits.size() == 1);
+		if (!collector.mHits.empty())
+			CHECK(collector.mHits[0].mFraction == 0.5f);
 	}
 
 	TEST_CASE("TestConvexHullShapeRay")
@@ -589,5 +600,66 @@ TEST_SUITE("RayShapeTests")
 		TestRayHelper(compound, cShape2Position + cShape2Rotation * Vec3(-2, 0, 0), cShape2Position + cShape2Rotation * Vec3(3, 0, 0));
 		TestRayHelper(compound, cShape2Position + cShape2Rotation * Vec3(0, -4, 0), cShape2Position + cShape2Rotation * Vec3(0, 5, 0));
 		TestRayHelper(compound, cShape2Position + cShape2Rotation * Vec3(0, 0, -6), cShape2Position + cShape2Rotation * Vec3(0, 0, 7));
+	}
+
+#ifdef JPH_DOUBLE_PRECISION
+	TEST_CASE("TestShortRayAtLargeCoordinates")
+	{
+		PhysicsTestContext context;
+		const NarrowPhaseQuery &query = context.GetSystem()->GetNarrowPhaseQuery();
+
+		// Float spacing is 0.5 m here. All offsets are exact binary fractions.
+		const double cBase = 6378137.0;
+		const RVec3 origin(cBase + 0.1875, 0, 0);
+		BodyID sphere_id = context.CreateSphere(RVec3(cBase + 0.625, 0, 0), 0.125f, EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate).GetID();
+		context.GetSystem()->OptimizeBroadPhase();
+
+		// The ray ends at the sphere center. Rounding the origin to cBase would make it stop short of the bounding box.
+		RayCastResult hit;
+		CHECK(query.CastRay(RRayCast(origin, Vec3(0.4375f, 0, 0)), hit));
+		CHECK(hit.mBodyID == sphere_id);
+		CHECK_APPROX_EQUAL(hit.mFraction * 0.4375f, 0.3125f);
+
+		// The ray starts inside the second sphere. Its exit at 0.4375 must not prune the nearer entry at 0.3125.
+		context.CreateSphere(RVec3(cBase + 0.375, 0, 0), 0.25f, EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate);
+		context.GetSystem()->OptimizeBroadPhase();
+
+		RayCastSettings settings;
+		settings.mTreatConvexAsSolid = false;
+		settings.mBackFaceModeConvex = EBackFaceMode::CollideWithBackFaces;
+		ClosestHitCollisionCollector<CastRayCollector> closest;
+		query.CastRay(RRayCast(origin, Vec3::sAxisX()), settings, closest);
+		CHECK(closest.HadHit());
+		CHECK(closest.mHit.mBodyID == sphere_id);
+		CHECK_APPROX_EQUAL(closest.mHit.mFraction, 0.3125f);
+	}
+#endif
+
+	// Test that the return value of CastRay only indicates if a hit was found by this call
+	TEST_CASE("TestNarrowPhaseCastRayExistingHit")
+	{
+		PhysicsTestContext c;
+		BodyID sphere_id = c.CreateSphere(RVec3::sZero(), 1.0f, EMotionType::Static, EMotionQuality::Discrete, Layers::NON_MOVING, EActivation::DontActivate).GetID();
+
+		// Sphere is hit at fraction 0.5
+		RRayCast ray { RVec3(0, 3, 0), Vec3(0, -4, 0) };
+		RayCastResult hit;
+		CHECK(c.GetSystem()->GetNarrowPhaseQuery().CastRay(ray, hit));
+		CHECK(hit.mBodyID == sphere_id);
+		CHECK_APPROX_EQUAL(hit.mFraction, 0.5f);
+
+		// Start with a hit that is further away
+		hit = RayCastResult();
+		hit.mFraction = 0.75f;
+		CHECK(c.GetSystem()->GetNarrowPhaseQuery().CastRay(ray, hit));
+		CHECK(hit.mBodyID == sphere_id);
+		CHECK_APPROX_EQUAL(hit.mFraction, 0.5f);
+
+		// Start with a hit that is closer
+		hit = RayCastResult();
+		hit.mFraction = 0.25f;
+		CHECK(!c.GetSystem()->GetNarrowPhaseQuery().CastRay(ray, hit));
+		CHECK(hit.mBodyID.IsInvalid());
+		CHECK(hit.mFraction == 0.25f);
 	}
 }

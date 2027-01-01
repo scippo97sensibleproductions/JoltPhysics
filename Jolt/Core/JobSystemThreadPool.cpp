@@ -39,7 +39,7 @@ void JobSystemThreadPool::StartThreads([[maybe_unused]] int inNumThreads)
 #if !defined(JPH_CPU_WASM) || defined(__EMSCRIPTEN_PTHREADS__) // If we're running without threads support we cannot create threads and we ignore the inNumThreads parameter
 	// Auto detect number of threads
 	if (inNumThreads < 0)
-		inNumThreads = thread::hardware_concurrency() - 1;
+		inNumThreads = max(int(thread::hardware_concurrency()) - 1, 0); // Note that hardware_concurrency can return 0 if the number of threads is unknown
 
 	// If no threads are requested we're done
 	if (inNumThreads == 0)
@@ -98,21 +98,49 @@ void JobSystemThreadPool::StopThreads()
 	// Ensure that there are no lingering jobs in the queue
 	ExecuteJobs();
 
-	// Destruct the dummy job
+	// Release the reference that the queue has to the dummy job.
+	// Note that the dummy is the last executed job, so somebody can still have a JobHandle to it.
 	uint64 dummy = mTail.load(std::memory_order_relaxed);
-	mJobs.DestructObject(sGetIndex(dummy));
+	mJobs.Get(sGetIndex(dummy)).Release();
 }
 
 JobSystemThreadPool::Job *JobSystemThreadPool::AllocateJob(const char *inName, ColorArg inColor, const JobFunction &inJobFunction, uint32 inNumDependencies)
 {
 	// Loop until we can get a job from the free list
+	// WARNING: If this loops forever, then inMaxJobs in the Init function is too low and needs to be increased
 	uint32 index;
+	bool reported = false;
 	for (;;)
 	{
 		index = mJobs.ConstructObject(inName, inColor, this, inJobFunction, inNumDependencies);
 		if (index != AvailableJobs::cInvalidObjectIndex)
 			break;
-		JPH_ASSERT(false, "No jobs available!");
+
+		// Jobs that have finished executing (e.g. by a barrier) remain in the queue until a worker thread removes them.
+		// If the worker threads don't get scheduled, the queue could grow until we run out of jobs, so free the finished jobs at the front of the queue now.
+		if (!mThreads.empty()) // Without threads we don't use the queue
+		{
+			bool freed_jobs = false;
+			while (Job *job = Dequeue(true))
+			{
+				job->Release(); // The job has already executed, so we only need to release the reference that was taken in Enqueue
+				freed_jobs = true;
+			}
+			if (freed_jobs)
+				continue; // Try to allocate a job again, maybe we can now get one
+		}
+
+		// Report the stall once, if this happens often, consider increasing inMaxJobs in the Init function
+		if (!reported)
+		{
+			Trace("JobSystemThreadPool: No jobs available, stalling! If this happens regularly consider increasing inMaxJobs in the Init function.");
+			reported = true;
+		}
+
+		// Wake up all threads so that they can execute and free the jobs that are in the queue
+		if (!mThreads.empty())
+			mSemaphore.Release((uint)mThreads.size());
+
 		std::this_thread::sleep_for(std::chrono::microseconds(100));
 	}
 	return &mJobs.Get(index);
@@ -195,13 +223,15 @@ void JobSystemThreadPool::Enqueue(Job *inJob)
 	}
 }
 
-JobSystem::Job *JobSystemThreadPool::Dequeue()
+JobSystem::Job *JobSystemThreadPool::Dequeue(bool inOnlyIfDone)
 {
 	for (;;)
 	{
 		uint64 head = mHead.load(std::memory_order_acquire);
 		uint64 tail = mTail.load(std::memory_order_acquire);
 		uint64 next = mJobs.Get(sGetIndex(head)).mNext.load(std::memory_order_acquire); // Node could be deleted but since we used a fixed freelist, the memory is still accessible
+		if (inOnlyIfDone && sGetIndex(next) != cNullIndex && !mJobs.Get(sGetIndex(next)).IsDone())
+			return nullptr; // First job in the queue has not finished yet (next could be stale, in which case we stop early, which is harmless)
 		if (head == mHead.load(std::memory_order_relaxed)) // Are head, tail and next consistent?
 		{
 			if (sGetIndex(head) == sGetIndex(tail)) // Is queue empty or tail falling behind?

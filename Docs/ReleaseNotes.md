@@ -2,14 +2,110 @@
 
 For breaking API changes see [this document](https://github.com/jrouwe/JoltPhysics/blob/master/Docs/APIChanges.md).
 
+## Unreleased changes
+
+### New functionality
+
+* The Samples application now runs in a web browser using WebGPU. See [Build/README.md](../Build/README.md) for build instructions.
+* Added a WebGPU implementation of `ComputeSystem` (`CreateComputeSystemWGPU`, enabled through the `JPH_USE_WGPU` CMake option when compiling with emscripten). Needs the Vulkan SDK to work. The application needs to be linked with `-sJSPI` or `-sASYNCIFY` because the `ComputeQueue` interface is blocking.
+* Added the `JPH_USE_WASM_THREADS` CMake option to compile the WASM build with multithreading support.
+* Added support for PowerPC VSX, the SIMD extension for PowerPC. It is used automatically on 64-bit PowerPC Little Endian.
+* `GaussianElimination` now uses Gaussian elimination with partial pivoting and back substitution instead of Gauss-Jordan elimination with full pivoting.
+* Added `ContactListener::OnContactSolved` which reports the impulses that the velocity solver applied to a contact (per point normal impulses, friction impulses and angular friction impulse). It is opt-in per contact through `ContactSettings::mReportContactSolved` and is also called for contacts resolved by continuous collision detection.
+* Installing Jolt now also installs `JoltConfigVersion.cmake`, so that `find_package` can be used with a version, e.g. `find_package(Jolt 5.8)`. Any installed version with the same major version that is equal to or newer than the requested version is accepted. Use a range to be more strict, e.g. `find_package(Jolt 5.8...<5.9)`.
+
+### Bug fixes
+
+* Floating point exceptions are now disabled while executing compute shaders on the CPU. GPUs don't raise FP exceptions and MSVC can vectorize the emulated shader code using SIMD lanes with uninitialized data, causing spurious FP exceptions (e.g. an overflow in `HairGridNormalize`).
+* `JobSystemThreadPool` could run out of jobs ("No jobs available!" assert) when its worker threads didn't get scheduled, e.g. when there were more worker threads than CPU cores available to the process. The assert is a trace now and the underlying issue has been fixed.
+* `ConvexHullShape::GetTrianglesNext` would not split faces into multiple batches when the number of triangles in a single face was bigger than `inMaxTrianglesRequested`. In this case it would return 0 which made the calling code think that all triangles were collected when they were not.
+* `DVec3::ToVec3RoundUp/Down` could round in the wrong direction on SSE4.1, AVX and NEON when the CPU was set to flush denormals to zero. `FPFlushDenormals` now also sets the denormals-are-zero flag on x86 so that it treats denormal inputs the same as on ARM.
+* `HeightFieldShape::GetTrianglesNext` could return the same triangles multiple times when the output buffer was full in the middle of a block.
+* A body that rotated 1.0e-6 radians or less per step kept its angular velocity but never rotated, e.g. at 600 Hz every angular velocity below 6e-4 rad/s was lost. Lowered the cut off to 1.0e-15 radians.
+* `HeightFieldShape::Clone` of a height field without any collision returned a shape that had uninitialized buffers and could report collision.
+* `HeightFieldShapeSettings::CalculateBitsPerSampleForError` read out of bounds when `mSampleCount` was not a multiple of `mBlockSize`.
+* A flat `HeightFieldShape` with a number of blocks per side that is not a power of 2 could return collisions and triangles beyond its far edges (and read out of bounds) because the inside-out height range of the padding blocks became valid after dequantization.
+* On MinGW, `SharedMutex::try_lock` / `try_lock_shared` could trigger a libstdc++ assert (`__ret == 0`) in debug builds when multiple threads used a mutex for the first time simultaneously. The mutex is now initialized in its constructor. See [bug report](https://sourceforge.net/p/mingw-w64/bugs/1044/).
+* `MotionProperties::SetMassProperties` replaced small but valid inertia tensors (all principal moments below about 1e-6 kg m^2) with the inertia of a sphere of radius 1 m. The degenerate inertia check is now relative to the mass of the body.
+* `EmptyShape` did not save its center of mass in `SaveBinaryState`, so it was lost when restoring the shape.
+* `TriangleShape` with a convex radius counted the convex radius twice in `ESupportMode::IncludeConvexRadius` and `ESupportMode::Default` mode, and ignored it in `ESupportMode::ExcludeConvexRadius` mode. This e.g. caused triangle vs plane collisions to report collisions too early with too large a penetration depth. The convex radius is now also scaled.
+* `RotatedTranslatedShape::CollideSoftBodyVertices` did not transform the scale before passing it to the inner shape, resulting in incorrect soft body collision when the shape was rotated and non-uniformly scaled.
+* `CapsuleShape::GetSupportingFace` returned the side of the cylinder for every direction when the cylinder was shorter than `cCapsuleProjectionSlop` (2 cm). When such a capsule was resting on one of its ends, its contact points could be up to its radius away from its deepest point, so it could sink into the floor. The supporting face of a capsule now goes through the support points of the two spheres (like `TaperedCapsuleShape`) instead of lying on the side of the cylinder.
+* `ManifoldBetweenTwoFaces` and `ClipPolyVsEdge` could produce contact points far away (or off the polygon edge) when a 2-vertex supporting edge was parallel or nearly parallel to the penetration axis, or when projecting clipped points onto a plane nearly perpendicular to the penetration axis (such as an upright short capsule on a large box). Both paths now guard against near-degenerate angles/edges and fall back to the single contact point.
+* `Vec3::ReinterpretAsInt`, `Vec4::ReinterpretAsInt` and `UVec4::ReinterpretAsFloat` violated the strict aliasing rule on platforms that don't use SSE or NEON (e.g. PowerPC, LoongArch and RISC-V). When compiled with GCC 16 and link time optimizations this caused the simulation to produce incorrect results (the `PhysicsDeterminismTests` failed and could hang on PowerPC 64-bit Little Endian).
+* `TaperedCapsuleShape::GetVolume` returned the volume of the bounding box of the shape. It now returns the exact volume.
+* Created workaround for GCC 16 bug that caused corrupted values for `Vec3::sUnitSphere` and `GetTrianglesContextVertexList::sCreateUnitSphereHelper`, see #2258.
+* `ScaledShape::GetInnerRadius` returned a negative radius for mirrored shapes. This could cause bodies with `EMotionQuality::LinearCast` to tunnel through other bodies.
+* `CapsuleShape`, `TaperedCapsuleShape` and `TaperedCylinderShape` lost their density and user data settings when the shapes reduced to a simpler shape (e.g. `CapsuleShape` to `SphereShape` because the height is zero).
+* Fixed a tangent ray reporting two hits on a sphere when collecting back faces.
+* `VehicleConstraint` used the shape origin instead of the center of mass to compute the suspension stiffness for springs using `FrequencyAndDamping` / `MassNormalizedStiffnessAndDamping`. Vehicles whose center of mass is offset along another axis than the up axis will behave differently.
+* `LinearCurve::GetValue` could return a value slightly outside of the range of the curve because of floating point round off. A tire friction curve with a minimum value of 0 could produce a slightly negative number resulting in a NaN friction (by default friction is combined with `Sqrt(friction1 * friction2)`).
+* `Ellipse::GetClosestPoint` never returned for a point very far away (e.g. a swing very far outside the limits in `SwingTwistConstraint` or `SixDOFConstraint`), which caused `PhysicsSystem::Update` to hang.
+* `Ellipse::GetClosestPoint` (used by the swing limits of `SwingTwistConstraint` and `SixDOFConstraint`) could trigger a spurious invalid floating point operation exception when compiled with MSVC in Release with `CROSS_PLATFORM_DETERMINISTIC` and `DOUBLE_PRECISION` and floating point exceptions enabled.
+* `SixDOFConstraint::GetConstraintSettings` discarded the spring settings for the translation limits, turning soft limits into hard limits when recreating the constraint.
+* The forces applied by an anti rollbar in a `VehicleConstraint` were wrong. The effect depended on the time step and was way too strong. The bug has been fixed, but vehicles with anti rollbars need to be retuned: Multiply the old `VehicleAntiRollBar::mStiffness` by `dt * (c + dt * k)` to keep the behavior the same, where `dt` is the time step and `k` and `c` are the stiffness and damping of the suspension spring. When you're configuring the suspension using frequency / damping, you can get these values by placing a breakpoint in `VehicleConstraint::SetupVelocityConstraint` and inspecting the `damping` and `stiffness` variables before they are divided by `cos_angle`. The default value of `VehicleAntiRollBar::mStiffness` has been increased from 1000 to 55000 so that the samples behave the same as before. This value is tuned for a 1500 kg car and can make light vehicles unstable, so scale it with the mass of your vehicle. Note that vehicles that were saved with the old default will still load a stiffness of 1000 and need to be updated.
+* In double precision mode, `NarrowPhaseQuery::CastRay`, `NarrowPhaseQuery::CastShape`, `BroadPhaseQuery::CastAABox`, `BroadPhaseQuery::CollideSphere` and `BroadPhaseQuery::CollideOrientedBox` could miss a body at large world coordinates due to rounding in the broad phase. Bodies using `EMotionQuality::LinearCast` could tunnel through other bodies for the same reason. `BroadPhaseQuery::CastRay` now takes a `const RRayCast &`. `BroadPhaseQuery::CollideSphere` and `BroadPhaseQuery::CollidePoint` now take an `RVec3Arg` position.
+* `EPAPenetrationDepth` could use uninitialized barycentric coordinates when the closest triangle was a sliver. This resulted in random contact points and made the simulation non-deterministic in rare cases.
+* `CharacterVirtual` still applied its weight to the ground body when the contact listener set `CharacterContactSettings::mCanReceiveImpulses` to false.
+* `CharacterVirtual` could crash or get a NaN velocity when it collided with a soft body or with a body that had some of its degrees of freedom disabled.
+* `PulleyConstraint` did not work correctly when one or more of the bodies were static or kinematic.
+* `VehicleConstraint` activated a dynamic body that had been removed from the `PhysicsSystem` (but not destroyed) when a wheel was touching it and the wheel collision test was not done every step (see `VehicleConstraint::SetNumStepsBetweenCollisionTestActive`). This caused a crash.
+* `VehicleConstraintSettings::RestoreBinaryState` crashed because the wheels were not created before restoring them. The type of the wheels is now stored in the stream.
+* `BodyCreationSettings::mUserData` and `ConstraintSettings::mUserData` were not saved by `SaveBinaryState`.
+* `PathConstraintPath::SetIsLooping` was not serialized in an `ObjectStream`, so a looping path was no longer looping after loading it.
+* `Body::GetSoftBodyCreationSettings` did not set `SoftBodyCreationSettings::mMakeRotationIdentity` to false, so recreating a soft body that had a rotation baked that rotation into the vertices.
+* `MotorcycleController::SaveState` did not save the integrated lean angle. This caused the simulation to diverge after restoring state when `MotorcycleControllerSettings::mLeanSpringIntegrationCoefficient` was not 0.
+* `DistanceConstraint` used the positions of the bodies from before the last correction to calculate its position error. Errors were corrected one solver iteration (or simulation step) too late.
+* `SixDOFConstraint` calculated the wrong velocity correction when all translation axis were fixed at an offset from the constraint position (`mLimitMin` = `mLimitMax` != 0).
+* `SixDOFConstraint::SetTranslationLimits` and `SetRotationLimits` did not enable friction when changing an axis from fixed to not fixed.
+* `GearConstraint` and `RackAndPinionConstraint` crashed when one of the bodies was static and changed the velocity of kinematic bodies.
+* `HingeConstraint` position motors took the shortest path to the target angle, even when the limits blocked that path. In this case the motor would push against the limit forever.
+* `PathConstraintPathHermite::GetPointOnPath` returned a point that was not on the path for negative fractions.
+* `ConvexHullShape::CastRay` against a flat convex hull (2 faces) tested against a wrong edge, causing incorrect hits and misses.
+* `TriangleShape` with a convex radius and a negative scale returned bounds that were too small or invalid. `TriangleShape::GetTrianglesNext` did not flip the winding order when the shape was scaled inside out.
+* `PlaneShape` returned a supporting face that was too small when colliding with a convex shape that was scaled up, causing missing contact points.
+* `MutableCompoundShape` queries continued after the collector requested an early out. This caused extra hits and made `GetIntersectingSubShapes` write beyond the end of the supplied buffer.
+* `StaticCompoundShape::CollidePoint` didn't call the `ShapeFilter` for the compound itself.
+* An empty `MutableCompoundShape` required 32 sub shape ID bits, so adding it to another compound failed.
+* `Shape::ScaleShape` only returned an error when all components of the scale were zero instead of when any of them was.
+* `HeightFieldShape::GetHeights` returned the offset instead of `cNoCollisionValue` for a height field without any collision.
+* `CollideShapeVsShapePerLeaf` ignored `CollideShapeSettings::mMaxSeparationDistance` when finding overlapping leaves, didn't fill in `CollideShapeResult::mBodyID2` and continued after an early out.
+* `InternalEdgeRemovingCollector` continued to report hits after an early out and `NarrowPhaseQuery::CollideShapeWithInternalEdgeRemoval` missed bodies when used with `ClosestHitPerBodyCollisionCollector`.
+* `TransformedShape::GetSubShapeTransformedShape` returned the wrong sub shape when the transformed shape was itself a sub shape of another shape.
+* `TransformedShape::CollectTransformedShapes` did not set `ShapeFilter::mBodyID2`.
+* `PhysicsSystem::OptimizeBroadPhase` could free nodes that were in use by a broad phase query on another thread.
+* A broad phase query that started while `PhysicsSystem::Update` or `PhysicsSystem::OptimizeBroadPhase` was swapping the broad phase tree could lock the wrong mutex, so nodes that were being visited could be freed by another thread.
+* `Indexify` did not weld all vertices that were within the weld distance. This could lead to less efficient `MeshShape`s.
+* `GJKClosestPoint::CastShape` restarted with a wrong search direction after advancing along the ray.
+* `StaticCompoundShapeSettings::Create` lost the user data when the compound had a single sub shape that was not at the origin.
+* When a `CharacterContactListener` rejected a contact with another `CharacterVirtual`, the character could move through all other `CharacterVirtual` objects during that step.
+* `Hair` added density to the grid for vertices that don't exist when not all strands had the same number of vertices.
+* Repeatedly adding and removing a batch of bodies in a broad phase layer that was empty during every `PhysicsSystem::Update` leaked nodes until the 'Out of nodes' error triggered.
+* `SwingTwistConstraint` position motors drove in the wrong direction when only the swing or only the twist motor was a position motor and the axis without motor was rotated away from the target orientation. It now ignores the rotation around that axis, like `SixDOFConstraint`.
+* When `PhysicsSettings::mNumPositionSteps` was 0, bodies in a large island (128 or more contacts and constraints) did not get their bounding box updated, their force and torque were not reset and they never went to sleep.
+* A soft body hitting a kinematic body would not properly see its velocity.
+* A soft body hitting a body with restricted angular DOFs would apply the wrong impulses on it.
+* A soft body that was a line segment would fail to calculate the inertia and assert.
+* Sensors did not take the vertex radius of soft bodies into account.
+* Soft body kinematic rods would apply damping to the velocity.
+* Soft body sleep test compared a squared velocity with a non squared velocity.
+* A soft body volume constraint would not resolve itself when it was moved inside out.
+* SoftBodyMotionProperties::SaveState forgot to save some of its skinning state.
+* SoftBodySharedSettings::CreateConstraints could accidentally add the same edge twice.
+* When two fast moving bodies with `EMotionQuality::LinearCast` collided, the impulse was applied to the second body as if it was still at the start of the time step, which gave it the wrong angular velocity.
+* Fixed determinism on MSVC ARM64 - it emitted FMA instructions in /fp:precise mode.
+* Fixed Release builds with MSVC for ARM64: `Vec3`/`Vec4` multiplied by a float, the `Vec3` constructors and `Sqrt` could use 0 instead of the Z or W component of another vector due to a compiler bug, and `Vec3`, `Vec4` and `Quat::IsNaN` always returned false when compiling with `/fp:fast`.
+* Fixed `Array::erase` moving and destroying non-trivially copyable elements when erasing an empty range.
+
 ## v5.7.0
 
 ### New functionality
 
-* The Samples application now runs on iOS and Android. See [Build/README.md](Build/README.md) for more information about the controls.
+* The Samples application now runs on iOS and Android. See [Build/README.md](../Build/README.md) for more information about the controls.
 * Added support for 64-bit `ObjectLayer`. This e.g. allows for more groups in case you're using `ObjectLayerPairFilterMask`.
 * Added `ModifyShapes` overload to `MutableCompoundShape`. Adds the ability to change position, rotation and shape at the same time.
 * `EstimateCollisionResponse` now takes surface velocities into account.
+* When `ENABLE_INSTALL` is on (the default), CMake now appends `d` to the Debug library name (e.g. `libJoltd.a`) so you can install Debug and Release libraries side by side.
 
 ### Bug fixes
 
@@ -46,7 +142,7 @@ For breaking API changes see [this document](https://github.com/jrouwe/JoltPhysi
 #### Multi Threading
 
 * Changed the queue in `JobSystemThreadPool` so that a worker thread that doesn't wake up cannot prevent new jobs from being added to the queue.
-* Fixed macOS thread performance checker warnings. Note that this requires suppressing 1 warning on the application side. See [Build/README.md](Build/README.md).
+* Fixed macOS thread performance checker warnings. Note that this requires suppressing 1 warning on the application side. See [Build/README.md](../Build/README.md).
 * `Semaphore::Acquire` ignored `sem_wait`'s `EINTR`. `JobSystemWithBarrier` could finish a wait early on Linux.
 * Fixed a race condition in `JobSystemWithBarrier` where a job that was added to a barrier could finish before the barrier counted it. When this happened, `WaitForJobs` could return too early resulting in memory corruption and a hang.
 * Suppressing clang thread safety analysis warnings which appeared under XCode 27.

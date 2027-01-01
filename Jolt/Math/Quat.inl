@@ -56,17 +56,41 @@ Quat Quat::operator * (QuatArg inRHS) const
 	float32x4_t zxyy = JPH_NEON_SHUFFLE_F32x4(xyzw, xyzw, 2, 0, 1, 1);
 	float32x4_t yzxz = JPH_NEON_SHUFFLE_F32x4(xyzw, xyzw, 1, 2, 0, 2);
 
-	float32x4_t m1 = vmulq_f32(abca, wwwx);
 	float32x4_t m2 = vmulq_f32(bcab, zxyy);
-	float32x4_t m3 = vaddq_f32(m1, m2);
+	float32x4_t m3 = JPH_NEON_VFMAQ_F32(m2, abca, wwwx);
 
 	uint32x4_t w_neg_mask = JPH_NEON_UINT32x4(0, 0, 0, 0x80000000u);
 	m3 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(m3), w_neg_mask));
 
 	float32x4_t m4 = vmulq_f32(dddd, xyzw);
-	float32x4_t m5 = vmulq_f32(cabc, yzxz);
-	float32x4_t m6 = vsubq_f32(m4, m5);
+	float32x4_t m6 = JPH_NEON_VFMSQ_F32(m4, cabc, yzxz);
 	float32x4_t m7 = vaddq_f32(m3, m6);
+
+	return Quat(Vec4(m7));
+#elif defined(JPH_USE_VSX)
+	Vec4::Type abcd = mValue.mValue;
+	Vec4::Type xyzw = inRHS.mValue.mValue;
+
+	Vec4::Type abca = __builtin_shufflevector(abcd, abcd, 0, 1, 2, 0);
+	Vec4::Type bcab = __builtin_shufflevector(abcd, abcd, 1, 2, 0, 1);
+	Vec4::Type cabc = __builtin_shufflevector(abcd, abcd, 2, 0, 1, 2);
+	Vec4::Type dddd = vec_splat(abcd, 3);
+
+	Vec4::Type wwwx = __builtin_shufflevector(xyzw, xyzw, 3, 3, 3, 0);
+	Vec4::Type zxyy = __builtin_shufflevector(xyzw, xyzw, 2, 0, 1, 1);
+	Vec4::Type yzxz = __builtin_shufflevector(xyzw, xyzw, 1, 2, 0, 2);
+
+	Vec4::Type m1 = vec_mul(abca, wwwx);
+	Vec4::Type m2 = vec_mul(bcab, zxyy);
+	Vec4::Type m3 = vec_add(m1, m2);
+
+	const UVec4::Type w_neg_mask = { 0, 0, 0, 0x80000000u };
+	m3 = (Vec4::Type)vec_xor((UVec4::Type)m3, w_neg_mask);
+
+	Vec4::Type m4 = vec_mul(dddd, xyzw);
+	Vec4::Type m5 = vec_mul(cabc, yzxz);
+	Vec4::Type m6 = vec_sub(m4, m5);
+	Vec4::Type m7 = vec_add(m3, m6);
 
 	return Quat(Vec4(m7));
 #else
@@ -129,15 +153,36 @@ Quat Quat::sMultiplyImaginary(Vec3Arg inLHS, QuatArg inRHS)
 	float32x4_t zxyy = JPH_NEON_SHUFFLE_F32x4(xyzw, xyzw, 2, 0, 1, 1);
 	float32x4_t yzxz = JPH_NEON_SHUFFLE_F32x4(xyzw, xyzw, 1, 2, 0, 2);
 
-	float32x4_t m1 = vmulq_f32(abca, wwwx);
 	float32x4_t m2 = vmulq_f32(bcab, zxyy);
-	float32x4_t m3 = vaddq_f32(m1, m2);
+	float32x4_t m3 = JPH_NEON_VFMAQ_F32(m2, abca, wwwx);
 
 	uint32x4_t w_neg_mask = JPH_NEON_UINT32x4(0, 0, 0, 0x80000000u);
 	m3 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(m3), w_neg_mask));
 
-	float32x4_t m4 = vmulq_f32(cabc, yzxz);
-	float32x4_t m7 = vsubq_f32(m3, m4);
+	float32x4_t m7 = JPH_NEON_VFMSQ_F32(m3, cabc, yzxz);
+
+	return Quat(Vec4(m7));
+#elif defined(JPH_USE_VSX)
+	Vec4::Type abc0 = inLHS.mValue;
+	Vec4::Type xyzw = inRHS.mValue.mValue;
+
+	Vec4::Type abca = __builtin_shufflevector(abc0, abc0, 0, 1, 2, 0);
+	Vec4::Type bcab = __builtin_shufflevector(abc0, abc0, 1, 2, 0, 1);
+	Vec4::Type cabc = __builtin_shufflevector(abc0, abc0, 2, 0, 1, 2);
+
+	Vec4::Type wwwx = __builtin_shufflevector(xyzw, xyzw, 3, 3, 3, 0);
+	Vec4::Type zxyy = __builtin_shufflevector(xyzw, xyzw, 2, 0, 1, 1);
+	Vec4::Type yzxz = __builtin_shufflevector(xyzw, xyzw, 1, 2, 0, 2);
+
+	Vec4::Type m1 = vec_mul(abca, wwwx);
+	Vec4::Type m2 = vec_mul(bcab, zxyy);
+	Vec4::Type m3 = vec_add(m1, m2);
+
+	const UVec4::Type w_neg_mask = { 0, 0, 0, 0x80000000u };
+	m3 = (Vec4::Type)vec_xor((UVec4::Type)m3, w_neg_mask);
+
+	Vec4::Type m4 = vec_mul(cabc, yzxz);
+	Vec4::Type m7 = vec_sub(m3, m4);
 
 	return Quat(Vec4(m7));
 #else

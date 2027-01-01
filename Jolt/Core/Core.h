@@ -148,7 +148,7 @@
 		#define JPH_DVECTOR_ALIGNMENT 8
 	#endif
 	#ifndef JPH_CROSS_PLATFORM_DETERMINISTIC // FMA is not compatible with cross platform determinism
-		#if defined(__ARM_FEATURE_FMA) && !defined(JPH_USE_FMADD)
+		#if (defined(__ARM_FEATURE_FMA) || defined(_M_ARM64) || defined(_M_ARM64EC)) && !defined(JPH_USE_FMADD) // MSVC does not define __ARM_FEATURE_FMA, but ARM64 always supports FMA
 			#define JPH_USE_FMADD
 		#endif
 	#endif
@@ -245,6 +245,13 @@
 	#endif
 	#define JPH_VECTOR_ALIGNMENT 16
 	#define JPH_DVECTOR_ALIGNMENT 8
+	#if defined(__VSX__) && defined(__POWER8_VECTOR__) && !defined(JPH_CPU_BIG_ENDIAN) && !defined(JPH_DISABLE_VSX)
+		// VSX is only used on Little Endian (which implies POWER8 or newer)
+		#define JPH_USE_VSX
+		#if !defined(JPH_CROSS_PLATFORM_DETERMINISTIC) && !defined(JPH_USE_FMADD) // FMA is not compatible with cross platform determinism
+			#define JPH_USE_FMADD // All CPUs that support VSX support fused multiply add
+		#endif
+	#endif
 #elif defined(__loongarch__)
 	// LoongArch CPU architecture
 	#define JPH_CPU_LOONGARCH
@@ -517,6 +524,7 @@ JPH_SUPPRESS_WARNINGS_STD_BEGIN
 #include <limits.h>
 #include <string.h>
 #include <new>
+#include <memory>
 #include <utility>
 #include <cmath>
 #include <sstream>
@@ -527,8 +535,14 @@ JPH_SUPPRESS_WARNINGS_STD_BEGIN
 #if defined(JPH_COMPILER_MSVC) || (defined(JPH_COMPILER_CLANG) && defined(_MSC_VER)) // MSVC or clang-cl
 	#include <malloc.h> // for alloca
 #endif
-#if defined(JPH_USE_SSE)
+#if defined(JPH_USE_SSE) && (defined(JPH_COMPILER_MSVC) || defined(JPH_USE_AVX) || defined(JPH_USE_F16C) || defined(JPH_USE_LZCNT) || defined(JPH_USE_TZCNT) || defined(JPH_USE_FMADD))
 	#include <immintrin.h>
+#elif defined(JPH_USE_SSE4_2)
+	#include <nmmintrin.h>
+#elif defined(JPH_USE_SSE4_1)
+	#include <smmintrin.h>
+#elif defined(JPH_USE_SSE)
+	#include <emmintrin.h>
 #elif defined(JPH_USE_NEON)
 	#ifdef JPH_COMPILER_MSVC
 		#include <intrin.h>
@@ -538,6 +552,12 @@ JPH_SUPPRESS_WARNINGS_STD_BEGIN
 	#endif
 #elif defined(JPH_USE_RVV)
 	#include <riscv_vector.h>
+#elif defined(JPH_USE_VSX)
+	#include <altivec.h>
+	// altivec.h can define these as macros which conflicts with C++
+	#undef vector
+	#undef pixel
+	#undef bool
 #endif
 JPH_SUPPRESS_WARNINGS_STD_END
 
@@ -666,10 +686,18 @@ static_assert(sizeof(uint64) == 8, "Invalid size of uint64");
 
 // Macro to enable floating point precise mode
 #if defined(JPH_COMPILER_CLANG)
+	// In clang, float_control(precise, on) also turns on floating point contraction (overriding -ffp-contract=off).
+	// This allows the compiler to generate FMA instructions, which are not compatible with cross platform determinism.
+	#ifdef JPH_CROSS_PLATFORM_DETERMINISTIC
+		#define JPH_PRECISE_MATH_CONTRACT _Pragma("clang fp contract(off)")
+	#else
+		#define JPH_PRECISE_MATH_CONTRACT
+	#endif
 	#define JPH_PRECISE_MATH_ON										\
 		_Pragma("clang diagnostic push")							\
 		_Pragma("clang diagnostic ignored \"-Wignored-pragmas\"")	\
 		_Pragma("float_control(precise, on, push)")					\
+		JPH_PRECISE_MATH_CONTRACT									\
 		_Pragma("clang diagnostic pop")
 	#define JPH_PRECISE_MATH_OFF									\
 		_Pragma("clang diagnostic push")							\
@@ -684,6 +712,17 @@ static_assert(sizeof(uint64) == 8, "Invalid size of uint64");
 #else
 	#define JPH_PRECISE_MATH_ON
 	#define JPH_PRECISE_MATH_OFF
+#endif
+
+// Same as JPH_PRECISE_MATH_ON, but when floating point exceptions are enabled this also prevents the compiler from generating code that triggers spurious exceptions.
+// MSVC can e.g. combine 2 divisions into a single SIMD division that calculates 0 / 0 in the unused lanes (this is allowed because we compile with /fp:except-).
+// Use JPH_PRECISE_MATH_OFF to restore the previous state.
+#if defined(JPH_COMPILER_MSVC) && defined(JPH_FLOATING_POINT_EXCEPTIONS_ENABLED)
+	#define JPH_PRECISE_MATH_ON_WITH_EXCEPTIONS						\
+		JPH_PRECISE_MATH_ON											\
+		__pragma(float_control(except, on))
+#else
+	#define JPH_PRECISE_MATH_ON_WITH_EXCEPTIONS JPH_PRECISE_MATH_ON
 #endif
 
 // Check if Thread Sanitizer is enabled

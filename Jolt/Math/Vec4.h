@@ -20,6 +20,8 @@ public:
 	using Type = __m128;
 #elif defined(JPH_USE_NEON)
 	using Type = float32x4_t;
+#elif defined(JPH_USE_VSX)
+	using Type = __vector float;
 #else
 	using Type = struct { float mData[4]; };
 #endif
@@ -115,6 +117,11 @@ public:
 	JPH_INLINE float			GetY() const									{ return vgetq_lane_f32(mValue, 1); }
 	JPH_INLINE float			GetZ() const									{ return vgetq_lane_f32(mValue, 2); }
 	JPH_INLINE float			GetW() const									{ return vgetq_lane_f32(mValue, 3); }
+#elif defined(JPH_USE_VSX)
+	JPH_INLINE float			GetX() const									{ return vec_extract(mValue, 0); }
+	JPH_INLINE float			GetY() const									{ return vec_extract(mValue, 1); }
+	JPH_INLINE float			GetZ() const									{ return vec_extract(mValue, 2); }
+	JPH_INLINE float			GetW() const									{ return vec_extract(mValue, 3); }
 #else
 	JPH_INLINE float			GetX() const									{ return mF32[0]; }
 	JPH_INLINE float			GetY() const									{ return mF32[1]; }
@@ -251,7 +258,7 @@ public:
 	/// Store 4 floats to memory
 	JPH_INLINE void				StoreFloat4(Float4 *outV) const;
 
-	/// Convert each component from a float to an int
+	/// Convert each component from a float to an int. The components must be in the range [0, 2^31), the result for other values differs per platform.
 	JPH_INLINE UVec4			ToInt() const;
 
 	/// Reinterpret Vec4 as a UVec4 (doesn't change the bits)
@@ -280,9 +287,11 @@ public:
 	JPH_INLINE Vec4				FlipSign() const;
 
 	/// Calculate the sine and cosine for each element of this vector (input in radians)
+	/// Input values need to be in the range [-2^15 * PI, 2^15 * PI], outside that range the returned value becomes invalid. When accumulating angles, wrap them periodically, e.g. to [-PI, PI].
 	inline void					SinCos(Vec4 &outSin, Vec4 &outCos) const;
 
 	/// Calculate the tangent for each element of this vector (input in radians)
+	/// Input values need to be in the range [-2^15 * PI, 2^15 * PI], outside that range the returned value becomes invalid. Precision near the asymptotes decreases for larger angles. When accumulating angles, wrap them periodically, e.g. to [-PI, PI].
 	inline Vec4					Tan() const;
 
 	/// Calculate the arc sine for each element of this vector (returns value in the range [-PI / 2, PI / 2])

@@ -27,6 +27,10 @@ String StringFormat(const char *inFMT, ...)
 
 void StringReplace(String &ioString, const string_view &inSearch, const string_view &inReplace)
 {
+	// An empty string can be found everywhere, so this would never finish
+	if (inSearch.empty())
+		return;
+
 	size_t index = 0;
 	for (;;)
 	{
@@ -72,10 +76,13 @@ void VectorToString(const Array<String> &inVector, String &outString, const stri
 	// Ensure string empty
 	outString.clear();
 
+	bool first = true;
 	for (const String &s : inVector)
 	{
 		// Add delimiter if not first element
-		if (!outString.empty())
+		if (first)
+			first = false;
+		else
 			outString.append(inDelimiter);
 
 		// Add element
@@ -88,7 +95,7 @@ String ToLower(const string_view &inString)
 	String out;
 	out.reserve(inString.length());
 	for (char c : inString)
-		out.push_back((char)tolower(c));
+		out.push_back((char)tolower((unsigned char)c)); // Cast because passing a negative value is undefined behavior
 	return out;
 }
 

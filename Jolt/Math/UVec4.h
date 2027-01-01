@@ -18,6 +18,8 @@ public:
 	using Type = __m128i;
 #elif defined(JPH_USE_NEON)
 	using Type = uint32x4_t;
+#elif defined(JPH_USE_VSX)
+	using Type = __vector unsigned int;
 #else
 	using Type = struct { uint32 mData[4]; };
 #endif
@@ -98,6 +100,11 @@ public:
 	JPH_INLINE uint32			GetY() const										{ return vgetq_lane_u32(mValue, 1); }
 	JPH_INLINE uint32			GetZ() const										{ return vgetq_lane_u32(mValue, 2); }
 	JPH_INLINE uint32			GetW() const										{ return vgetq_lane_u32(mValue, 3); }
+#elif defined(JPH_USE_VSX)
+	JPH_INLINE uint32			GetX() const										{ return vec_extract(mValue, 0); }
+	JPH_INLINE uint32			GetY() const										{ return vec_extract(mValue, 1); }
+	JPH_INLINE uint32			GetZ() const										{ return vec_extract(mValue, 2); }
+	JPH_INLINE uint32			GetW() const										{ return vec_extract(mValue, 3); }
 #else
 	JPH_INLINE uint32			GetX() const										{ return mU32[0]; }
 	JPH_INLINE uint32			GetY() const										{ return mU32[1]; }
@@ -142,7 +149,7 @@ public:
 	/// Replicate the W component to all components
 	JPH_INLINE UVec4			SplatW() const;
 
-	/// Convert each component from an int to a float
+	/// Convert each component from an int to a float. The components must be smaller than 2^31, the result for other values differs per platform.
 	JPH_INLINE Vec4				ToFloat() const;
 
 	/// Reinterpret UVec4 as a Vec4 (doesn't change the bits)

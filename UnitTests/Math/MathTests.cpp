@@ -5,6 +5,7 @@
 #include "UnitTestFramework.h"
 #include <Jolt/Math/Mat44.h>
 #include <Jolt/Math/FindRoot.h>
+#include <Jolt/Core/FPFlushDenormals.h>
 
 TEST_SUITE("Mat44Tests")
 {
@@ -102,6 +103,14 @@ TEST_SUITE("Mat44Tests")
 		}
 
 		{
+			// Quadratic with a repeated root
+			float x1, x2;
+			CHECK(FindRoot(1.0f, -2.0f, 1.0f, x1, x2) == 1);
+			CHECK(x1 == 1.0f);
+			CHECK(x2 == 1.0f);
+		}
+
+		{
 			// Quadratic without solution
 			float x1, x2;
 			CHECK(FindRoot(2.0f, 1.0f, 8.0f, x1, x2) == 0);
@@ -128,10 +137,15 @@ TEST_SUITE("Mat44Tests")
 			float x1, x2;
 			CHECK(FindRoot(0.0f, 0.0f, 1.0f, x1, x2) == 0);
 		}
-	}
 
-	JPH_SUPPRESS_WARNING_PUSH
-	JPH_MSVC_SUPPRESS_WARNING(4746) // volatile access of 'X' is subject to / volatile : <iso | ms> setting; consider using __iso_volatile_load / store intrinsic functions
+		{
+			// Double precision: these roots are too close together to be separated in single precision
+			double x1, x2;
+			CHECK(FindRoot(1.0, -2.00001, 1.00001, x1, x2) == 2);
+			CHECK(abs(min(x1, x2) - 1.0) < 1.0e-9);
+			CHECK(abs(max(x1, x2) - 1.00001) < 1.0e-9);
+		}
+	}
 
 	TEST_CASE("TestDifferenceOfProducts")
 	{
@@ -147,8 +161,6 @@ TEST_SUITE("Mat44Tests")
 	#endif
 	}
 
-	JPH_SUPPRESS_WARNING_POP
-
 	TEST_CASE("TestMulRSqrtApproximate")
 	{
 		for (float y = FLT_MIN; y < 1.0e10f; y *= 1.5f)
@@ -157,5 +169,27 @@ TEST_SUITE("Mat44Tests")
 			float expected = (5.0f / Sqrt(y));
 			CHECK_APPROX_EQUAL(expected, result, expected * 3.0e-7f); // about 22 bits of precision
 		}
+	}
+
+	TEST_CASE("TestMulRSqrtApproximateFlushDenormals")
+	{
+		// Half of this value is a denormal
+		FPFlushDenormals flush_denormals;
+		JPH_UNUSED(flush_denormals);
+		CHECK_APPROX_EQUAL(MulRSqrtApproximate(1.0e-19f, 1.5f * FLT_MIN), 1.0e-19f / Sqrt(1.5f * FLT_MIN), 1.0e-5f);
+	}
+
+	TEST_CASE("TestCenterAngleAroundZeroLargeAngle")
+	{
+		// These angles are so large that subtracting 2 PI doesn't change them
+		for (float angle : { 1.0e9f, -1.0e9f, 1.0e30f, -1.0e30f, FLT_MAX })
+		{
+			float result = CenterAngleAroundZero(angle);
+			CHECK((result >= -JPH_PI && result <= JPH_PI));
+		}
+
+		// Check that we get the same angle
+		for (int i = 1; i < 10; ++i)
+			CHECK_APPROX_EQUAL(CenterAngleAroundZero(2000.0f * JPH_PI * i + 1.0f), 1.0f, 1.0e-2f);
 	}
 }

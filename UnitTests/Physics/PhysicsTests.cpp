@@ -9,6 +9,7 @@
 #include "LoggingContactListener.h"
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Collision/Shape/CylinderShape.h>
 #include <Jolt/Physics/Collision/Shape/RotatedTranslatedShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
@@ -19,6 +20,7 @@
 #include <Jolt/Physics/Body/BodyLockMulti.h>
 #include <Jolt/Physics/Constraints/PointConstraint.h>
 #include <Jolt/Physics/StateRecorderImpl.h>
+#include <Jolt/Core/StreamWrapper.h>
 
 JPH_SUPPRESS_WARNINGS_STD_BEGIN
 #include <cstring>
@@ -323,6 +325,16 @@ TEST_SUITE("PhysicsTests")
 		// Convert back to body settings
 		BodyCreationSettings body_settings2 = body->GetBodyCreationSettings();
 		CHECK(body_settings2.mUserData == 0x5678123443218765);
+
+		// Save / restore the settings
+		stringstream data;
+		StreamOutWrapper stream_out(data);
+		body_settings2.SaveBinaryState(stream_out);
+		StreamInWrapper stream_in(data);
+		BodyCreationSettings body_settings3;
+		body_settings3.RestoreBinaryState(stream_in);
+		CHECK(!stream_in.IsFailed());
+		CHECK(body_settings3.mUserData == 0x5678123443218765);
 	}
 
 	TEST_CASE("TestPhysicsConstraintUserData")
@@ -345,6 +357,15 @@ TEST_SUITE("PhysicsTests")
 		// Convert back to constraint settings
 		Ref<ConstraintSettings> constraint_settings2 = constraint->GetConstraintSettings();
 		CHECK(constraint_settings2->mUserData == 0x5678123443218765);
+
+		// Save / restore the settings
+		stringstream data;
+		StreamOutWrapper stream_out(data);
+		constraint_settings2->SaveBinaryState(stream_out);
+		StreamInWrapper stream_in(data);
+		ConstraintSettings::ConstraintResult result = ConstraintSettings::sRestoreFromBinaryState(stream_in);
+		CHECK(result.IsValid());
+		CHECK(result.Get()->mUserData == 0x5678123443218765);
 	}
 
 	TEST_CASE("TestPhysicsPosition")
@@ -427,6 +448,45 @@ TEST_SUITE("PhysicsTests")
 		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInverseMass(), 1.0f / cOverriddenMass);
 		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInertiaRotation(), cOverriddenInertiaRotation);
 		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInverseInertiaDiagonal(), cOverriddenInertiaDiagonal.Reciprocal());
+	}
+
+	// Test that small but valid inertia is not replaced by the fallback inertia (see: #2220)
+	TEST_CASE("TestPhysicsSmallInertia")
+	{
+		PhysicsTestContext c;
+		BodyInterface &bi = c.GetBodyInterface();
+
+		// A cylinder of 9 mm high with a radius of 5 mm and a mass of 4 g
+		const float cHalfHeight = 0.0045f;
+		const float cRadius = 0.005f;
+		const float cMass = 0.004f;
+		const float cInertiaXZ = cMass * (3.0f * Square(cRadius) + Square(2.0f * cHalfHeight)) / 12.0f;
+		const float cInertiaY = 0.5f * cMass * Square(cRadius);
+		const Vec3 cExpectedInertiaDiagonal(cInertiaXZ, cInertiaY, cInertiaXZ);
+
+		// Calculate inertia of the cylinder
+		BodyCreationSettings body_settings(new CylinderShapeSettings(cHalfHeight, cRadius, 0.2f * cRadius), RVec3::sZero(), Quat::sIdentity(), EMotionType::Dynamic, Layers::MOVING);
+		body_settings.mOverrideMassProperties = EOverrideMassProperties::CalculateInertia;
+		body_settings.mMassPropertiesOverride.mMass = cMass;
+		Body &b1 = *bi.CreateBody(body_settings);
+		CHECK_APPROX_EQUAL(b1.GetMotionProperties()->GetInverseMass(), 1.0f / cMass);
+		CHECK_APPROX_EQUAL(b1.GetMotionProperties()->GetLocalSpaceInverseInertia() * Mat44::sScale(cExpectedInertiaDiagonal), Mat44::sIdentity(), 1.0e-5f);
+
+		// Provide the inertia directly (values similar to a finger link of a robot hand)
+		const float cOverriddenMass = 0.01f;
+		const Vec3 cOverriddenInertiaDiagonal(3.0e-7f, 2.0e-7f, 1.0e-7f);
+		body_settings.mOverrideMassProperties = EOverrideMassProperties::MassAndInertiaProvided;
+		body_settings.mMassPropertiesOverride.mMass = cOverriddenMass;
+		body_settings.mMassPropertiesOverride.mInertia = Mat44::sScale(cOverriddenInertiaDiagonal);
+		Body &b2 = *bi.CreateBody(body_settings);
+		CHECK_APPROX_EQUAL(b2.GetMotionProperties()->GetInverseMass(), 1.0f / cOverriddenMass);
+		CHECK_APPROX_EQUAL(b2.GetMotionProperties()->GetLocalSpaceInverseInertia() * Mat44::sScale(cOverriddenInertiaDiagonal), Mat44::sIdentity(), 1.0e-5f);
+
+		// Degenerate inertia should still fall back to the inertia of a sphere with radius 1
+		body_settings.mMassPropertiesOverride.mInertia = Mat44::sScale(1.0e-12f * cOverriddenMass);
+		Body &b3 = *bi.CreateBody(body_settings);
+		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInverseInertiaDiagonal(), Vec3::sReplicate(2.5f / cOverriddenMass));
+		CHECK_APPROX_EQUAL(b3.GetMotionProperties()->GetInertiaRotation(), Quat::sIdentity());
 	}
 
 	// Test a box free falling under gravity
@@ -2550,5 +2610,88 @@ TEST_SUITE("PhysicsTests")
 		// We should receive a contact removal event
 		CHECK(contact_listener.Contains(LoggingContactListener::EType::Remove, floor_id, SubShapeID(), box_id, SubShapeID()));
 		contact_listener.Clear();
+	}
+
+	// A body must turn no matter how small the rotation of a single step is
+	TEST_CASE("TestPhysicsSlowRotation")
+	{
+		PhysicsTestContext c;
+		c.ZeroGravity();
+
+		// Rotate by 5.0e-7 radians per step
+		const float cAnglePerStep = 5.0e-7f;
+		const float cSimulationTime = 10.0f;
+		const Vec3 cAngularVelocity(0, 0, cAnglePerStep / c.GetStepDeltaTime());
+
+		Body &body = c.CreateBox(RVec3::sZero(), Quat::sIdentity(), EMotionType::Dynamic, EMotionQuality::Discrete, Layers::MOVING, Vec3::sOne());
+		body.SetAllowSleeping(false);
+		body.GetMotionProperties()->SetAngularDamping(0.0f);
+		body.SetAngularVelocity(cAngularVelocity);
+
+		c.Simulate(cSimulationTime);
+
+		const Quat expected = c.PredictOrientation(Quat::sIdentity(), cAngularVelocity, Vec3::sZero(), cSimulationTime);
+		CHECK(expected.GetZ() > 1.0e-4f);
+		CHECK_APPROX_EQUAL(body.GetRotation().GetZ(), expected.GetZ(), 1.0e-7f);
+	}
+
+	// Test that a large island is updated in the same way as a small island when there are no position steps
+	TEST_CASE("TestLargeIslandNoPositionSteps")
+	{
+		for (int num_bodies : { 10, 200 }) // Constraint count below and above LargeIslandSplitter::cLargeIslandTreshold
+		{
+			PhysicsTestContext c;
+			c.ZeroGravity();
+			PhysicsSettings settings = c.GetSystem()->GetPhysicsSettings();
+			settings.mNumPositionSteps = 0;
+			c.GetSystem()->SetPhysicsSettings(settings);
+
+			// Create a chain of spheres
+			const Vec3 cVelocity(0, 10.0f, 0);
+			Array<Body *> bodies;
+			for (int i = 0; i < num_bodies; ++i)
+			{
+				Body &body = c.CreateSphere(RVec3(2.0f * float(i), 0, 0), 0.5f, EMotionType::Dynamic, EMotionQuality::Discrete, Layers::MOVING);
+				body.SetLinearVelocity(cVelocity);
+				body.GetMotionProperties()->SetLinearDamping(0.0f);
+				if (i > 0)
+				{
+					PointConstraintSettings constraint;
+					constraint.mPoint1 = constraint.mPoint2 = RVec3(2.0f * float(i) - 1.0f, 0, 0);
+					c.CreateConstraint<PointConstraint>(*bodies.back(), body, constraint);
+				}
+				bodies.push_back(&body);
+			}
+
+			// Apply a force to all bodies that should only be active for 1 step
+			const Vec3 cAcceleration(0, 60.0f, 0);
+			for (Body *b : bodies)
+				b->AddForce(cAcceleration / b->GetMotionProperties()->GetInverseMass());
+			for (int step = 0; step < 10; ++step)
+				c.SimulateSingleStep();
+
+			Vec3 expected_velocity = cVelocity + cAcceleration * c.GetDeltaTime();
+			for (const Body *b : bodies)
+			{
+				// Check that the force was reset after the 1st step
+				CHECK_APPROX_EQUAL(b->GetLinearVelocity(), expected_velocity, 1.0e-3f);
+
+				// Check that the bounding box moved along with the body
+				CHECK(b->GetWorldSpaceBounds().Contains(b->GetPosition()));
+			}
+
+			// Check that the broad phase was updated
+			AllHitCollisionCollector<CollideShapeBodyCollector> collector;
+			const Body *last = bodies.back();
+			c.GetSystem()->GetBroadPhaseQuery().CollidePoint(last->GetPosition(), collector);
+			CHECK((collector.mHits.size() == 1 && collector.mHits[0] == last->GetID()));
+
+			// Check that the bodies go to sleep
+			for (Body *b : bodies)
+				b->SetLinearVelocity(Vec3::sZero());
+			c.Simulate(1.0f);
+			for (const Body *b : bodies)
+				CHECK(!b->IsActive());
+		}
 	}
 }

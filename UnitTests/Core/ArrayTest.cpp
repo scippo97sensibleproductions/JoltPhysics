@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "UnitTestFramework.h"
+#include "NoAddressOf.h"
 
 TEST_SUITE("ArrayTest")
 {
@@ -283,6 +284,32 @@ TEST_SUITE("ArrayTest")
 		arr.push_back(std::move(arr2));
 		CHECK(arr2.size() == 0);
 		CHECK(arr[0] == Array<int>({ 1, 2, 3 }));
+	}
+
+	TEST_CASE("TestNoAddressOf")
+	{
+		const NoAddressOf value(2);
+
+		Array<NoAddressOf> arr;
+		arr.push_back(NoAddressOf(1));
+		arr.push_back(value);
+		arr.emplace_back(3);
+		CHECK(arr == Array<NoAddressOf>({ NoAddressOf(1), NoAddressOf(2), NoAddressOf(3) }));
+
+		arr.insert(arr.begin(), value);
+		const Array<NoAddressOf> to_insert = { value };
+		arr.insert(arr.end(), to_insert.begin(), to_insert.end());
+		arr.erase(arr.begin() + 1);
+		CHECK(arr == Array<NoAddressOf>({ NoAddressOf(2), NoAddressOf(2), NoAddressOf(3), NoAddressOf(2) }));
+
+		Array<NoAddressOf> arr2(arr);
+		CHECK(arr2 == arr);
+		arr2 = { NoAddressOf(4) };
+		CHECK(arr2 == Array<NoAddressOf>({ NoAddressOf(4) }));
+		arr2 = arr;
+		CHECK(arr2 == arr);
+		arr2 = Array<NoAddressOf>(3, value);
+		CHECK(arr2 == Array<NoAddressOf>({ NoAddressOf(2), NoAddressOf(2), NoAddressOf(2) }));
 	}
 
 	TEST_CASE("TestEmplaceBack")
@@ -604,6 +631,36 @@ TEST_SUITE("ArrayTest")
 		CHECK(arr == Array<int>({ 1, 2 }));
 	}
 
+	TEST_CASE("TestEraseEmptyRangeNonTriv")
+	{
+		Array<NonTriv> arr({ NonTriv(1), NonTriv(2), NonTriv(3) });
+		NonTriv::sReset();
+		auto it = arr.begin() + 1;
+		CHECK(arr.erase(it, it) == it);
+		CHECK(arr.size() == 3);
+		CHECK(NonTriv::sNumCopyConstructors == 0);
+		CHECK(NonTriv::sNumMoveConstructors == 0);
+		CHECK(NonTriv::sNumDestructors == 0);
+		CHECK(arr[0].Value() == 1);
+		CHECK(arr[1].Value() == 2);
+		CHECK(arr[2].Value() == 3);
+	}
+
+	TEST_CASE("TestEraseEmptyRangeEndNonTriv")
+	{
+		Array<NonTriv> arr({ NonTriv(1), NonTriv(2), NonTriv(3) });
+		NonTriv::sReset();
+		auto it = arr.end();
+		CHECK(arr.erase(it, it) == it);
+		CHECK(arr.size() == 3);
+		CHECK(NonTriv::sNumCopyConstructors == 0);
+		CHECK(NonTriv::sNumMoveConstructors == 0);
+		CHECK(NonTriv::sNumDestructors == 0);
+		CHECK(arr[0].Value() == 1);
+		CHECK(arr[1].Value() == 2);
+		CHECK(arr[2].Value() == 3);
+	}
+
 	TEST_CASE("TestEraseMultipleBegin")
 	{
 		Array<int> arr({ 1, 2, 3, 4, 5 });
@@ -623,6 +680,24 @@ TEST_SUITE("ArrayTest")
 		Array<int> arr({ 1, 2, 3, 4, 5 });
 		arr.erase(arr.begin() + 3, arr.begin() + 5);
 		CHECK(arr == Array<int>({ 1, 2, 3 }));
+	}
+
+	TEST_CASE("TestEraseAll")
+	{
+		Array<int> arr({ 1, 2, 3, 4, 5 });
+		arr.erase(arr.begin(), arr.begin() + 5);
+		CHECK(arr.empty());
+	}
+
+	TEST_CASE("TestEraseAllNonTriv")
+	{
+		Array<NonTriv> arr({ NonTriv(1), NonTriv(2), NonTriv(3), NonTriv(4), NonTriv(5) });
+		NonTriv::sReset();
+		arr.erase(arr.begin(), arr.begin() + 5);
+		CHECK(arr.empty());
+		CHECK(NonTriv::sNumCopyConstructors == 0);
+		CHECK(NonTriv::sNumMoveConstructors == 0);
+		CHECK(NonTriv::sNumDestructors == 5);
 	}
 
 	TEST_CASE("TestEquals")
@@ -716,5 +791,32 @@ TEST_SUITE("ArrayTest")
 
 		CHECK(*(arr.rbegin() + 3) == 3);
 		CHECK(*(arr.rend() - 3) == 3);
+	}
+
+	TEST_CASE("TestReverseIteratorAccess")
+	{
+		struct Element
+		{
+			int		mValue;
+		};
+
+		Array<Element> arr;
+		for (int i = 0; i < 5; ++i)
+			arr.push_back({ i });
+
+		// Access members through the iterator
+		Array<Element>::reverse_iterator it = arr.rbegin();
+		CHECK(it->mValue == 4);
+		it->mValue = 10;
+		CHECK(arr[4].mValue == 10);
+
+		// Convert reverse iterator to const reverse iterator
+		const Array<Element>::const_reverse_iterator cit(it);
+		CHECK(cit->mValue == 10);
+		CHECK((cit + 1)->mValue == 3);
+		CHECK(((cit + 2) - 1)->mValue == 3);
+		Array<Element>::const_reverse_iterator cit2 = arr.crend();
+		cit2 = it;
+		CHECK(cit2 == cit);
 	}
 }
