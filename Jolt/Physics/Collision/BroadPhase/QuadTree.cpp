@@ -543,9 +543,45 @@ QuadTree::NodeID QuadTree::BuildTree(const BodyVector &inBodies, TrackingVector 
 	// Calculate centers of all bodies that are to be inserted
 	Vec3 *centers = new Vec3 [inNumber];
 	JPH_ASSERT(IsAligned(centers, JPH_VECTOR_ALIGNMENT));
-	Vec3 *c = centers;
-	for (const NodeID *n = ioNodeIDs, *n_end = ioNodeIDs + inNumber; n < n_end; ++n, ++c)
-		*c = GetNodeOrBodyBounds(inBodies, *n).GetCenter();
+	Vec3 center_min = Vec3::sReplicate(cLargeFloat), center_max = Vec3::sReplicate(-cLargeFloat);
+	float largest[3] = { 0.0f, 0.0f, 0.0f }; // The three longest box sides and whose they are, longest first
+	int largest_idx[3] = { -1, -1, -1 };
+	for (int i = 0; i < inNumber; ++i)
+	{
+		AABox bounds = GetNodeOrBodyBounds(inBodies, ioNodeIDs[i]);
+		centers[i] = bounds.GetCenter();
+		center_min = Vec3::sMin(center_min, centers[i]);
+		center_max = Vec3::sMax(center_max, centers[i]);
+
+		float size = bounds.GetSize().ReduceMax();
+		if (size > largest[2])
+		{
+			int at = size > largest[0]? 0 : (size > largest[1]? 1 : 2);
+			for (int j = 2; j > at; --j)
+			{
+				largest[j] = largest[j - 1];
+				largest_idx[j] = largest_idx[j - 1];
+			}
+			largest[at] = size;
+			largest_idx[at] = i;
+		}
+	}
+
+	// AxlePhysics: a ground below everything makes every box above it in the tree as large as itself, so that each query visits them all.
+	// Up to three such bodies become children of the root, where they cost one test.
+	int num_large = 0;
+	if (inNumber > 8)
+	{
+		float limit = 0.5f * (center_max - center_min).ReduceMax();
+		while (num_large < 3 && largest[num_large] > limit && largest_idx[num_large] >= 0)
+			++num_large;
+	}
+	std::sort(largest_idx, largest_idx + num_large); // Lowest first: a swap below then never moves one that is still to come
+	for (int i = 0; i < num_large; ++i)
+	{
+		std::swap(ioNodeIDs[i], ioNodeIDs[largest_idx[i]]);
+		std::swap(centers[i], centers[largest_idx[i]]);
+	}
 
 	// The algorithm is a recursive tree build, but to avoid the call overhead we keep track of a stack here
 	struct StackEntry
@@ -567,7 +603,26 @@ QuadTree::NodeID QuadTree::BuildTree(const BodyVector &inBodies, TrackingVector 
 	stack[0].mDepth = 0;
 	stack[0].mNodeBoundsMin = Vec3::sReplicate(cLargeFloat);
 	stack[0].mNodeBoundsMax = Vec3::sReplicate(-cLargeFloat);
-	sPartition4(ioNodeIDs, centers, 0, inNumber, stack[0].mSplit);
+	if (num_large == 0)
+		sPartition4(ioNodeIDs, centers, 0, inNumber, stack[0].mSplit);
+	else
+	{
+		// Each large one is a child, the rest is divided over the children that are left
+		int *split = stack[0].mSplit;
+		for (int i = 0; i <= num_large; ++i)
+			split[i] = i;
+		split[4] = inNumber;
+		if (num_large < 3)
+		{
+			sPartition(ioNodeIDs + num_large, centers + num_large, inNumber - num_large, split[3]);
+			split[3] += num_large;
+		}
+		if (num_large == 1)
+		{
+			sPartition(ioNodeIDs + 1, centers + 1, split[3] - 1, split[2]);
+			split[2] += 1;
+		}
+	}
 
 	for (;;)
 	{
@@ -1074,65 +1129,102 @@ JPH_INLINE void QuadTree::WalkTree(const ObjectLayerFilter &inObjectLayerFilter,
 
 void QuadTree::CastRay(const RayCast &inRay, RayCastBodyCollector &ioCollector, const ObjectLayerFilter &inObjectLayerFilter, const TrackingVector &inTracking) const
 {
-	class Visitor
+	// AxlePhysics: a walk made for rays. The signs of the direction tell which side of every box the ray meets first, so a box takes 6 planes without
+	// sorting them, and the closest child is visited next without going over the stack.
+	// An axis the ray does not move along gets a huge factor: an origin between the two planes then gives -huge .. huge, one outside gives an empty range.
+	// An unused child (min > max) gives an empty range too.
+	struct Entry
 	{
-	public:
-		/// Constructor
-		JPH_INLINE				Visitor(const RayCast &inRay, RayCastBodyCollector &ioCollector) :
-			mOrigin(inRay.mOrigin),
-			mInvDirection(inRay.mDirection),
-			mCollector(ioCollector)
-		{
-			mFractionStack.resize(cStackSize);
-			mFractionStack[0] = -1;
-		}
-
-		/// Returns true if further processing of the tree should be aborted
-		JPH_INLINE bool			ShouldAbort() const
-		{
-			return mCollector.ShouldEarlyOut();
-		}
-
-		/// Returns true if this node / body should be visited, false if no hit can be generated
-		JPH_INLINE bool			ShouldVisitNode(int inStackTop) const
-		{
-			return mFractionStack[inStackTop] < mCollector.GetEarlyOutFraction();
-		}
-
-		/// Visit nodes, returns number of hits found and sorts ioChildNodeIDs so that they are at the beginning of the vector.
-		JPH_INLINE int			VisitNodes(Vec4Arg inBoundsMinX, Vec4Arg inBoundsMinY, Vec4Arg inBoundsMinZ, Vec4Arg inBoundsMaxX, Vec4Arg inBoundsMaxY, Vec4Arg inBoundsMaxZ, UVec4 &ioChildNodeIDs, int inStackTop)
-		{
-			// Test the ray against 4 bounding boxes
-			Vec4 fraction = RayAABox4(mOrigin, mInvDirection, inBoundsMinX, inBoundsMinY, inBoundsMinZ, inBoundsMaxX, inBoundsMaxY, inBoundsMaxZ);
-
-			// Sort so that highest values are first (we want to first process closer hits and we process stack top to bottom)
-			return SortReverseAndStore(fraction, mCollector.GetEarlyOutFraction(), ioChildNodeIDs, &mFractionStack[inStackTop]);
-		}
-
-		/// Visit a body, returns false if the algorithm should terminate because no hits can be generated anymore
-		JPH_INLINE void			VisitBody(const BodyID &inBodyID, int inStackTop)
-		{
-			// Store potential hit with body
-			BroadPhaseCastResult result { inBodyID, mFractionStack[inStackTop] };
-			mCollector.AddHit(result);
-		}
-
-		/// Called when the stack is resized, this allows us to resize the fraction stack to match the new stack size
-		JPH_INLINE void			OnStackResized(size_t inNewStackSize)
-		{
-			mFractionStack.resize(inNewStackSize);
-		}
-
-	private:
-		Vec3					mOrigin;
-		RayInvDirection			mInvDirection;
-		RayCastBodyCollector &	mCollector;
-		Array<float, STLLocalAllocator<float, cStackSize>> mFractionStack;
+		float					mFraction;
+		NodeID					mID;
 	};
 
-	Visitor visitor(inRay, ioCollector);
-	WalkTree(inObjectLayerFilter, inTracking, visitor JPH_IF_TRACK_BROADPHASE_STATS(, mCastRayStats));
+	alignas(16) float inv[4];
+	int near_row[3], far_row[3]; // Rows of 4 floats in a node: min x y z, max x y z
+	for (int i = 0; i < 3; ++i)
+	{
+		float d = inRay.mDirection[i];
+		inv[i] = abs(d) <= 1.0e-20f? 1.0e18f : 1.0f / d;
+		near_row[i] = inv[i] < 0.0f? i + 3 : i;
+		far_row[i] = inv[i] < 0.0f? i : i + 3;
+	}
+	const __m128 invx = _mm_set1_ps(inv[0]), invy = _mm_set1_ps(inv[1]), invz = _mm_set1_ps(inv[2]);
+	const __m128 ox = _mm_set1_ps(inRay.mOrigin.GetX()), oy = _mm_set1_ps(inRay.mOrigin.GetY()), oz = _mm_set1_ps(inRay.mOrigin.GetZ());
+
+	Entry local_stack[cStackSize];
+	Array<Entry> heap_stack; // Only for a tree too deep for the local one
+	Entry *stack = local_stack;
+	int capacity = cStackSize, top = 0;
+	float early_out = ioCollector.GetEarlyOutFraction();
+
+	Entry cur { -1.0f, GetCurrentRoot().GetNodeID() };
+	for (;;)
+	{
+		if (cur.mFraction < early_out)
+		{
+			if (cur.mID.IsBody())
+			{
+				BodyID body_id = cur.mID.GetBodyID();
+				ObjectLayer object_layer = inTracking[body_id.GetIndex()].mObjectLayer; // We're not taking a lock on the body, so it may be in the process of being removed so check if the object layer is invalid
+				if (object_layer != cObjectLayerInvalid && inObjectLayerFilter.ShouldCollide(object_layer))
+				{
+					ioCollector.AddHit(BroadPhaseCastResult { body_id, cur.mFraction });
+					if (ioCollector.ShouldEarlyOut())
+						return;
+					early_out = ioCollector.GetEarlyOutFraction();
+				}
+			}
+			else if (cur.mID.IsValid())
+			{
+				const Node &node = mAllocator->Get(cur.mID.GetNodeIndex());
+				const float *rows = reinterpret_cast<const float *>(&node.mBoundsMinX);
+				auto plane = [rows](int inRow, __m128 inOrigin, __m128 inInv) { return _mm_mul_ps(_mm_sub_ps(_mm_load_ps(rows + 4 * inRow), inOrigin), inInv); };
+				__m128 t_near = _mm_max_ps(_mm_max_ps(plane(near_row[0], ox, invx), plane(near_row[1], oy, invy)), plane(near_row[2], oz, invz));
+				__m128 t_far = _mm_min_ps(_mm_min_ps(plane(far_row[0], ox, invx), plane(far_row[1], oy, invy)), plane(far_row[2], oz, invz));
+				__m128 hit = _mm_and_ps(_mm_cmple_ps(t_near, t_far), _mm_and_ps(_mm_cmpge_ps(t_far, _mm_setzero_ps()), _mm_cmplt_ps(t_near, _mm_set1_ps(early_out))));
+				uint32 mask = uint32(_mm_movemask_ps(hit));
+				if (mask != 0)
+				{
+					alignas(16) float fraction[4];
+					alignas(16) NodeID id[4];
+					_mm_store_ps(fraction, t_near);
+					node.LoadChildNodeIDs().StoreInt4Aligned(reinterpret_cast<uint32 *>(id));
+
+					if (top + 4 > capacity)
+					{
+						heap_stack.resize(size_t(capacity) * 2);
+						if (stack == local_stack)
+							memcpy(heap_stack.data(), local_stack, sizeof(local_stack));
+						stack = heap_stack.data();
+						capacity *= 2;
+					}
+
+					// The closest child is next, the others go on the stack with the furthest at the bottom
+					uint32 i = CountTrailingZeros(mask);
+					cur = { fraction[i], id[i] };
+					int bottom = top;
+					while ((mask &= mask - 1) != 0)
+					{
+						i = CountTrailingZeros(mask);
+						Entry e { fraction[i], id[i] };
+						if (e.mFraction < cur.mFraction)
+							std::swap(e, cur);
+						int at = top++;
+						for (; at > bottom && stack[at - 1].mFraction < e.mFraction; --at)
+							stack[at] = stack[at - 1];
+						stack[at] = e;
+					}
+					continue;
+				}
+			}
+		}
+
+		if (top == 0)
+			return;
+		cur = stack[--top];
+	}
 }
+
 
 void QuadTree::CollideAABox(const AABox &inBox, CollideShapeBodyCollector &ioCollector, const ObjectLayerFilter &inObjectLayerFilter, const TrackingVector &inTracking) const
 {
