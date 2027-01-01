@@ -22,6 +22,7 @@
 #include <Jolt/Geometry/EPAPenetrationDepth.h>
 #include <Jolt/Geometry/OrientedBox.h>
 #include <Jolt/ObjectStream/TypeDeclarations.h>
+#include <Jolt/Physics/Collision/SphereVsBox.h>
 
 JPH_NAMESPACE_BEGIN
 
@@ -561,6 +562,11 @@ void ConvexShape::sRegister()
 			CollisionDispatch::sRegisterCollideShape(s1, s2, sCollideConvexVsConvex);
 			CollisionDispatch::sRegisterCastShape(s1, s2, sCastConvexVsConvex);
 		}
+
+	// AxlePhysics: a sphere against a box has a direct answer
+	CollisionDispatch::sRegisterCollideShape(EShapeSubType::Sphere, EShapeSubType::Box, sCollideSphereVsBox);
+	CollisionDispatch::sRegisterCollideShape(EShapeSubType::Box, EShapeSubType::Sphere, CollisionDispatch::sReversedCollideShape);
+	CollisionDispatch::sRegisterCastShape(EShapeSubType::Sphere, EShapeSubType::Box, sCastSphereVsBox);
 }
 
 JPH_NAMESPACE_END
