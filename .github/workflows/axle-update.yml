@@ -1,0 +1,48 @@
+name: Follow Jolt
+
+# Every week: merge Jolt's master into the branch axle, up to the newest commit that builds, passes the tests of AxlePhysics and is not slower.
+# AxlePhysics notices the new commit by itself. An issue says when a commit needs a person. The work is done by update-fork.ps1 in AxlePhysics.
+on:
+  schedule:
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: axle-update
+
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+        with:
+          ref: axle
+          fetch-depth: 0
+          # GitHub lets the workflow's own token push no commit that changes a workflow file. If Jolt's do, this secret is needed: see AXLEPHYSICS.md.
+          token: ${{ secrets.AXLE_PUSH_TOKEN || github.token }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - id: update
+        run: |
+          $axle = "$env:RUNNER_TEMP/AxlePhysics"
+          git clone --quiet --depth 1 https://github.com/scippo97sensibleproductions/AxlePhysics $axle
+          & "$axle/update-fork.ps1" -Fork $PWD -Report $env:RUNNER_TEMP | Tee-Object -Variable out | Out-Host
+          $out | Where-Object { $_ -match '^\w+=' } >> $env:GITHUB_OUTPUT
+      - if: steps.update.outputs.moved == 'true'
+        run: git push origin axle
+      - if: steps.update.outputs.held
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $title = "Jolt ${{ steps.update.outputs.held }} needs a merge by hand"
+          if (gh issue list --repo $env:GITHUB_REPOSITORY --state open --search "$title in:title" --json number --jq '.[].number') { exit 0 }
+          gh issue create --repo $env:GITHUB_REPOSITORY --title $title --body-file "$env:RUNNER_TEMP/HELD.md"
