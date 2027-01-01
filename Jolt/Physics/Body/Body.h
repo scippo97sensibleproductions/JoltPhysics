@@ -331,6 +331,11 @@ public:
 	uint64					GetUserData() const												{ return mUserData; }
 	void					SetUserData(uint64 inUserData)									{ mUserData = inUserData; }
 
+	/// AxlePhysics: marks in the user data. A contact or pair of two bodies that both carry the mark is handled without asking the application.
+	static constexpr uint64	cUserDataPlainContacts = 1;										///< Nobody listens to ongoing contacts and the body's own friction and restitution are right
+	static constexpr uint64	cUserDataNoPairRules = 2;										///< The simulation shape filter would accept every pair
+	static inline bool		sBothMarked(const Body &inBody1, const Body &inBody2, uint64 inMark) { return (inBody1.mUserData & inBody2.mUserData & inMark) != 0; }
+
 	/// Get surface normal of a particular sub shape and its world space surface position on this body
 	inline Vec3				GetWorldSpaceSurfaceNormal(const SubShapeID &inSubShapeID, RVec3Arg inPosition) const;
 

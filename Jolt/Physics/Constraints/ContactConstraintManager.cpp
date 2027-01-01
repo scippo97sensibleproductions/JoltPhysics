@@ -886,7 +886,7 @@ void ContactConstraintManager::TemplatedGetContactsFromCache(ContactAllocator &i
 		Vec3 world_space_normal = rotation2.Multiply3x3(Vec3::sLoadFloat3Unsafe(output_cm->mContactNormal)).Normalized();
 
 		// Call contact listener to update settings
-		if (mContactListener != nullptr)
+		if (mContactListener != nullptr && !Body::sBothMarked(inBody1, inBody2, Body::cUserDataPlainContacts))
 		{
 			// Convert constraint to manifold structure for callback
 			ContactManifold manifold;
@@ -1169,7 +1169,7 @@ void ContactConstraintManager::TemplatedAddContactConstraint(ContactAllocator &i
 	if (old_manifold_kv != nullptr)
 	{
 		// Call point persisted listener
-		if (mContactListener != nullptr)
+		if (mContactListener != nullptr && !Body::sBothMarked(inBody1, inBody2, Body::cUserDataPlainContacts))
 			mContactListener->OnContactPersisted(inBody1, inBody2, inManifold, settings);
 
 		// Fetch the contact points from the old manifold

@@ -1120,7 +1120,7 @@ void PhysicsSystem::ProcessBodyPair(ContactAllocator &ioContactAllocator, const 
 		settings.mInternalEdgeRemovalVertexToleranceSq = mPhysicsSettings.mInternalEdgeRemovalVertexToleranceSq;
 
 		// Create shape filter
-		SimShapeFilterWrapper shape_filter(mSimShapeFilter, body1);
+		SimShapeFilterWrapper shape_filter(Body::sBothMarked(*body1, *body2, Body::cUserDataNoPairRules)? nullptr : mSimShapeFilter, body1);
 		shape_filter.SetBody2(body2);
 
 		// Get transforms relative to body1
