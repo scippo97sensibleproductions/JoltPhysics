@@ -161,11 +161,18 @@ public:
 	/// Get the number of contact constraints that were found
 	uint32						GetNumConstraints() const											{ return min<uint32>(uint32(mNumConstraintsAndNextConstraintOffset.load(memory_order_relaxed)), mMaxConstraints); }
 
-	/// Update constraint indices to constraint offsets
-	void						ConstraintIdxToConstraintOffset(uint32 *ioConstraintIdxBegin, const uint32 *inConstraintIdxEnd) const;
+	/// AxlePhysics: what sorting and splitting an island need to know of a contact constraint. Those run on one thread while the others wait, and
+	/// the constraints themselves are half a kilobyte each, spread over megabytes.
+	struct ContactRecord
+	{
+		uint64					mSortKey;
+		uint32					mOffset;									///< Where the constraint is in mConstraints
+		uint32					mActiveIndex1;								///< Body::GetIndexInActiveBodiesInternal, or Body::cInactiveIndex for a body that is not dynamic
+		uint32					mActiveIndex2;
+	};
 
-	/// Sort contact constraints deterministically
-	void						SortContacts(uint32 *ioConstraintOffsetBegin, uint32 *inConstraintOffsetEnd) const;
+	/// Turn constraint indices into offsets, in a deterministic order. Returns the records in that same order, they stay valid until the end of the step.
+	const ContactRecord *		SortContacts(uint32 *ioConstraintIdxBegin, const uint32 *inConstraintIdxEnd);
 
 	/// Get the affected bodies for a given constraint
 	inline void					GetAffectedBodies(uint32 inConstraintOffset, const Body *&outBody1, const Body *&outBody2) const
@@ -174,6 +181,16 @@ public:
 		outBody1 = constraint.mBody1;
 		outBody2 = constraint.mBody2;
 	}
+
+	/// AxlePhysics: the same as WarmStartVelocityConstraints, SolveVelocityConstraints and StoreAppliedImpulses, for contacts of which no two share a dynamic body.
+	/// inBlock is where the blocks of this range start; every range needs ceil(count / 8) blocks of its own, filled by WarmStartWide.
+	struct WideContacts;
+	struct WidePositions;
+	void						PrepareWide(uint inNumBlocks);
+	void						WarmStartWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock, float inRatio);
+	void						SolveWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock);
+	void						StoreWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock) const;
+	void						SolvePositionsWide(const uint32 *inBegin, const uint32 *inEnd, uint32 inBlock);	///< The same as SolvePositionConstraints, after StoreWide
 
 	/// Apply last frame's impulses as an initial guess for this frame's impulses
 	template <class MotionPropertiesCallback>
@@ -545,6 +562,14 @@ private:
 	template <EMotionType Type1, EMotionType Type2>
 	static bool					sSolvePositionConstraint(ContactConstraintBase &ioConstraint, Body &ioBody1, Body &ioBody2, const PhysicsSettings &inSettings, const ManifoldCache &inManifoldCache);
 
+	// AxlePhysics: eight contacts solved at once, see ContactConstraintsWide.inl
+	template <EMotionType Type1, EMotionType Type2>
+	static void					sPackWide(WideContacts &ioWide, uint inLane, ContactConstraintBase &inConstraint);
+
+	WideContacts *				mWide = nullptr;
+	WidePositions *				mWidePositions = nullptr;
+	uint						mWideCapacity = 0;
+
 	/// The main physics settings instance
 	const PhysicsSettings &		mPhysicsSettings;
 
@@ -558,6 +583,9 @@ private:
 	/// The constraints that were added this frame
 	uint8 *						mConstraints = nullptr; ///< Cast to ContactConstraint<MotionType1, MotionType2> depending on the motion types of the bodies in the constraint
 	uint32 *					mConstraintIdxToOffset = nullptr; ///< Maps from constraint index to offset in mConstraints
+	ContactRecord *				mContactRecords = nullptr; ///< AxlePhysics: per constraint index
+	ContactRecord *				mSortedRecords = nullptr; ///< AxlePhysics: the records per island, sorted. Each island takes its part from mNumSortedRecords
+	atomic<uint32>				mNumSortedRecords { 0 };
 	uint32						mMaxConstraints = 0;
 	atomic<uint64>				mNumConstraintsAndNextConstraintOffset { 0 }; // Lower 32 bits: number of constraints, upper 32 bits next constraint offset
 

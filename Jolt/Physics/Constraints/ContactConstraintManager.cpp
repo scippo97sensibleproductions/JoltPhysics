@@ -13,8 +13,10 @@
 #include <Jolt/Physics/IslandBuilder.h>
 #include <Jolt/Physics/DeterminismLog.h>
 #include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Core/InsertionSort.h>
 #include <Jolt/Core/QuickSort.h>
 #include <Jolt/Core/Prefetch.h>
+#include <immintrin.h>
 #ifdef JPH_DEBUG_RENDERER
 	#include <Jolt/Renderer/DebugRenderer.h>
 #endif // JPH_DEBUG_RENDERER
@@ -724,6 +726,12 @@ ContactConstraintManager::~ContactConstraintManager()
 {
 	JPH_ASSERT(mConstraints == nullptr);
 	JPH_ASSERT(mConstraintIdxToOffset == nullptr);
+
+	if (mWide != nullptr)
+	{
+		AlignedFree(mWide);
+		AlignedFree(mWidePositions);
+	}
 }
 
 void ContactConstraintManager::Init(uint inMaxBodyPairs, uint inMaxContactConstraints)
@@ -757,6 +765,8 @@ void ContactConstraintManager::PrepareConstraintBuffer(PhysicsUpdateContext *inC
 	mConstraints = (uint8 *)inContext->mTempAllocator->Allocate(mMaxConstraints * cMaxConstraintSize);
 	JPH_ASSERT(mConstraintIdxToOffset == nullptr);
 	mConstraintIdxToOffset = (uint32 *)inContext->mTempAllocator->Allocate(mMaxConstraints * sizeof(uint32));
+	mContactRecords = (ContactRecord *)inContext->mTempAllocator->Allocate(mMaxConstraints * sizeof(ContactRecord));
+	mSortedRecords = (ContactRecord *)inContext->mTempAllocator->Allocate(mMaxConstraints * sizeof(ContactRecord));
 }
 
 template <EMotionType Type1, EMotionType Type2>
@@ -809,6 +819,7 @@ JPH_INLINE ContactConstraintManager::ContactConstraint<Type1, Type2> *ContactCon
 	uint32 constraint_offset = uint32(constraint_idx_and_constraint_offset >> 32);
 	JPH_ASSERT(constraint_offset + constraint_size <= mMaxConstraints * cMaxConstraintSize);
 	mConstraintIdxToOffset[constraint_idx] = constraint_offset;
+	mContactRecords[constraint_idx] = { inSortKey, constraint_offset, body1_dynamic? inBody1.GetIndexInActiveBodiesInternal() : Body::cInactiveIndex, body2_dynamic? inBody2.GetIndexInActiveBodiesInternal() : Body::cInactiveIndex };
 
 	// Construct constraint
 	ContactConstraint<Type1, Type2> *constraint = reinterpret_cast<ContactConstraint<Type1, Type2> *>(mConstraints + constraint_offset);
@@ -1478,23 +1489,20 @@ void ContactConstraintManager::OnCCDContactAdded(ContactAllocator &ioContactAllo
 	JPH_ASSERT(outSettings.mIsSensor || !(inBody1.IsSensor() || inBody2.IsSensor()), "Sensors cannot be converted into regular bodies by a contact callback!");
 }
 
-void ContactConstraintManager::ConstraintIdxToConstraintOffset(uint32 *ioConstraintIdxBegin, const uint32 *inConstraintIdxEnd) const
-{
-	for (uint32 *i = ioConstraintIdxBegin; i < inConstraintIdxEnd; ++i)
-		*i = mConstraintIdxToOffset[*i];
-}
-
-void ContactConstraintManager::SortContacts(uint32 *ioConstraintOffsetBegin, uint32 *inConstraintOffsetEnd) const
+const ContactConstraintManager::ContactRecord *ContactConstraintManager::SortContacts(uint32 *ioConstraintIdxBegin, const uint32 *inConstraintIdxEnd)
 {
 	JPH_PROFILE_FUNCTION();
 
-	QuickSort(ioConstraintOffsetBegin, inConstraintOffsetEnd, [this](uint32 inLHS, uint32 inRHS) {
-		const ContactConstraintBase &lhs = *reinterpret_cast<const ContactConstraintBase *>(mConstraints + inLHS);
-		const ContactConstraintBase &rhs = *reinterpret_cast<const ContactConstraintBase *>(mConstraints + inRHS);
+	uint32 num = uint32(inConstraintIdxEnd - ioConstraintIdxBegin);
+	ContactRecord *sorted = mSortedRecords + mNumSortedRecords.fetch_add(num, memory_order_relaxed);
 
+	auto less = [this](const ContactRecord &inLHS, const ContactRecord &inRHS) {
 		// Most of the time the sort key will be different so we sort on that
-		if (lhs.mSortKey != rhs.mSortKey)
-			return lhs.mSortKey < rhs.mSortKey;
+		if (inLHS.mSortKey != inRHS.mSortKey)
+			return inLHS.mSortKey < inRHS.mSortKey;
+
+		const ContactConstraintBase &lhs = *reinterpret_cast<const ContactConstraintBase *>(mConstraints + inLHS.mOffset);
+		const ContactConstraintBase &rhs = *reinterpret_cast<const ContactConstraintBase *>(mConstraints + inRHS.mOffset);
 
 		// If they're equal we use the IDs of body 1 to order
 		if (lhs.mBody1 != rhs.mBody1)
@@ -1504,9 +1512,39 @@ void ContactConstraintManager::SortContacts(uint32 *ioConstraintOffsetBegin, uin
 		if (lhs.mBody2 != rhs.mBody2)
 			return lhs.mBody2->GetID() < rhs.mBody2->GetID();
 
-		JPH_ASSERT(inLHS == inRHS, "Hash collision, ordering will be inconsistent");
+		JPH_ASSERT(inLHS.mOffset == inRHS.mOffset, "Hash collision, ordering will be inconsistent");
 		return false;
-	});
+	};
+
+	// The keys are hashes, so their top bits spread the contacts evenly over buckets that are already in order
+	constexpr uint cMaxBits = 11;
+	uint bits = num < 32? 0 : min(cMaxBits, 31 - CountLeadingZeros(num) - 1);
+	uint32 start[(1 << cMaxBits) + 1];
+	memset(start, 0, ((size_t(1) << bits) + 1) * sizeof(uint32));
+	auto bucket = [bits](uint64 inKey) { return bits == 0? 0 : uint32(inKey >> (64 - bits)); };
+	for (const uint32 *i = ioConstraintIdxBegin; i < inConstraintIdxEnd; ++i)
+		start[bucket(mContactRecords[*i].mSortKey) + 1]++;
+	uint32 largest = 0;
+	for (uint32 b = 1; b <= (1u << bits); ++b)
+	{
+		largest = max(largest, start[b]);
+		start[b] += start[b - 1];
+	}
+	for (const uint32 *i = ioConstraintIdxBegin; i < inConstraintIdxEnd; ++i)
+	{
+		const ContactRecord &record = mContactRecords[*i];
+		sorted[start[bucket(record.mSortKey)]++] = record;
+	}
+
+	// What is left is the order within a bucket of a few
+	if (largest <= 64)
+		InsertionSort(sorted, sorted + num, less);
+	else
+		QuickSort(sorted, sorted + num, less);
+
+	for (uint32 i = 0; i < num; ++i)
+		ioConstraintIdxBegin[i] = sorted[i].mOffset;
+	return sorted;
 }
 
 void ContactConstraintManager::FinalizeContactCacheAndCallContactPointRemovedCallbacks(uint inExpectedNumBodyPairs, uint inExpectedNumManifolds)
@@ -2003,6 +2041,7 @@ void ContactConstraintManager::RecycleConstraintBuffer()
 {
 	// Reset constraint array
 	mNumConstraintsAndNextConstraintOffset = 0;
+	mNumSortedRecords = 0;
 
 	// Store read / write cache
 	mReadCache = &mCache[mCacheWriteIdx ^ 1];
@@ -2012,11 +2051,16 @@ void ContactConstraintManager::RecycleConstraintBuffer()
 void ContactConstraintManager::FinishConstraintBuffer()
 {
 	// Free constraints buffer
+	mUpdateContext->mTempAllocator->Free(mSortedRecords, mMaxConstraints * sizeof(ContactRecord));
+	mSortedRecords = nullptr;
+	mUpdateContext->mTempAllocator->Free(mContactRecords, mMaxConstraints * sizeof(ContactRecord));
+	mContactRecords = nullptr;
 	mUpdateContext->mTempAllocator->Free(mConstraintIdxToOffset, mMaxConstraints * sizeof(uint32));
 	mConstraintIdxToOffset = nullptr;
 	mUpdateContext->mTempAllocator->Free(mConstraints, mMaxConstraints * cMaxConstraintSize);
 	mConstraints = nullptr;
 	mNumConstraintsAndNextConstraintOffset = 0;
+	mNumSortedRecords = 0;
 
 	// Reset update context
 	mUpdateContext = nullptr;
@@ -2042,5 +2086,7 @@ bool ContactConstraintManager::RestoreState(StateRecorder &inStream, const State
 
 	return success;
 }
+
+#include "ContactConstraintsWide.inl"
 
 JPH_NAMESPACE_END

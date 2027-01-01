@@ -286,6 +286,7 @@ public:
 private:
 	friend class BodyManager;
 	friend class Body;
+	friend class ContactConstraintManager;
 
 	// 1st cache line
 	// 16 byte aligned

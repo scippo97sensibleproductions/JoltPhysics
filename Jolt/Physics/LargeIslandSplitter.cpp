@@ -12,9 +12,42 @@
 #include <Jolt/Core/Profiler.h>
 #include <Jolt/Core/TempAllocator.h>
 
+#include <cstdlib>
+#include <immintrin.h>
+
 //#define JPH_LARGE_ISLAND_SPLITTER_DEBUG
 
 JPH_NAMESPACE_BEGIN
+
+int LargeIslandSplitter::sSwitch(int inIndex)
+{
+	static const struct Values
+	{
+		Values()
+		{
+			const char *names[] = { "AXLE_SPIN", "AXLE_BATCHDIV", "AXLE_NOSIMD" };
+			for (int i = 0; i < 3; ++i)
+			{
+				const char *v = std::getenv(names[i]);
+				mValue[i] = v != nullptr? std::atoi(v) : 0;
+			}
+		}
+		int mValue[3];
+	} sValues;
+	return sValues.mValue[inIndex];
+}
+
+void LargeIslandSplitter::Waiter::Wait()
+{
+	if (mIdle < sSwitch(0))
+	{
+		++mIdle;
+		for (int i = 0; i < 4; ++i)
+			_mm_pause();
+	}
+	else
+		std::this_thread::yield();
+}
 
 LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 &outConstraintsBegin, uint32 &outConstraintsEnd, uint32 &outContactsBegin, uint32 &outContactsEnd, bool &outFirstIteration)
 {
@@ -52,7 +85,7 @@ LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 
 	}
 
 	// Then try to actually get the batch
-	uint64 status = mStatus.fetch_add(cBatchSize, memory_order_acquire);
+	uint64 status = mStatus.fetch_add(mBatchSize, memory_order_acquire);
 	int iteration = sGetIteration(status);
 	if (iteration >= mNumIterations)
 		return EStatus::AllBatchesDone;
@@ -87,7 +120,7 @@ LargeIslandSplitter::EStatus LargeIslandSplitter::Splits::FetchNextBatch(uint32 
 	if (item_begin >= num_items)
 		return EStatus::WaitingForBatch;
 
-	uint item_end = min(item_begin + cBatchSize, num_items);
+	uint item_end = min(item_begin + mBatchSize, num_items);
 	if (item_end >= num_constraints)
 	{
 		if (item_begin < num_constraints)
@@ -206,7 +239,7 @@ void LargeIslandSplitter::Prepare(const IslandBuilder &inIslandBuilder, uint32 i
 		if (island_size >= cLargeIslandTreshold)
 		{
 			mNumSplitIslands++;
-			mContactAndConstraintsSize += island_size;
+			mContactAndConstraintsSize += AlignUp(island_size, cSplitAlignment) + cSplitPadding;
 		}
 		else
 			break; // If this island doesn't have enough constraints, the next islands won't either since they're sorted from big to small
@@ -235,24 +268,26 @@ void LargeIslandSplitter::Prepare(const IslandBuilder &inIslandBuilder, uint32 i
 
 uint LargeIslandSplitter::AssignSplit(const Body *inBody1, const Body *inBody2)
 {
-	uint32 idx1 = inBody1->GetIndexInActiveBodiesInternal();
-	uint32 idx2 = inBody2->GetIndexInActiveBodiesInternal();
+	return AssignSplit(inBody1->IsDynamic()? inBody1->GetIndexInActiveBodiesInternal() : Body::cInactiveIndex, inBody2->IsDynamic()? inBody2->GetIndexInActiveBodiesInternal() : Body::cInactiveIndex);
+}
 
+uint LargeIslandSplitter::AssignSplit(uint32 inActiveIndex1, uint32 inActiveIndex2)
+{
 	// Test if either index is negative
-	if (idx1 == Body::cInactiveIndex || !inBody1->IsDynamic())
+	if (inActiveIndex1 == Body::cInactiveIndex)
 	{
 		// Body 1 is not active or a kinematic body, so we only need to set 1 body
-		JPH_ASSERT(idx2 < mNumActiveBodies);
-		SplitMask &mask = mSplitMasks[idx2];
+		JPH_ASSERT(inActiveIndex2 < mNumActiveBodies);
+		SplitMask &mask = mSplitMasks[inActiveIndex2];
 		uint split = min(CountTrailingZeros(~uint32(mask)), cNonParallelSplitIdx);
 		mask |= SplitMask(1U << split);
 		return split;
 	}
-	else if (idx2 == Body::cInactiveIndex || !inBody2->IsDynamic())
+	else if (inActiveIndex2 == Body::cInactiveIndex)
 	{
 		// Body 2 is not active or a kinematic body, so we only need to set 1 body
-		JPH_ASSERT(idx1 < mNumActiveBodies);
-		SplitMask &mask = mSplitMasks[idx1];
+		JPH_ASSERT(inActiveIndex1 < mNumActiveBodies);
+		SplitMask &mask = mSplitMasks[inActiveIndex1];
 		uint split = min(CountTrailingZeros(~uint32(mask)), cNonParallelSplitIdx);
 		mask |= SplitMask(1U << split);
 		return split;
@@ -260,10 +295,10 @@ uint LargeIslandSplitter::AssignSplit(const Body *inBody1, const Body *inBody2)
 	else
 	{
 		// If both bodies are active, we need to set 2 bodies
-		JPH_ASSERT(idx1 < mNumActiveBodies);
-		JPH_ASSERT(idx2 < mNumActiveBodies);
-		SplitMask &mask1 = mSplitMasks[idx1];
-		SplitMask &mask2 = mSplitMasks[idx2];
+		JPH_ASSERT(inActiveIndex1 < mNumActiveBodies);
+		JPH_ASSERT(inActiveIndex2 < mNumActiveBodies);
+		SplitMask &mask1 = mSplitMasks[inActiveIndex1];
+		SplitMask &mask2 = mSplitMasks[inActiveIndex2];
 		uint split = min(CountTrailingZeros((~uint32(mask1)) & (~uint32(mask2))), cNonParallelSplitIdx);
 		SplitMask mask = SplitMask(1U << split);
 		mask1 |= mask;
@@ -284,7 +319,7 @@ uint LargeIslandSplitter::AssignToNonParallelSplit(const Body *inBody)
 	return cNonParallelSplitIdx;
 }
 
-bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder &inIslandBuilder, const BodyManager &inBodyManager, const ContactConstraintManager &inContactManager, Constraint **inActiveConstraints, CalculateSolverSteps &ioStepsCalculator)
+bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder &inIslandBuilder, const BodyManager &inBodyManager, const ContactConstraintManager &inContactManager, const ContactConstraintManager::ContactRecord *inContacts, Constraint **inActiveConstraints, CalculateSolverSteps &ioStepsCalculator)
 {
 	// Get the contacts in this island
 	uint32 *contacts_start, *contacts_end;
@@ -311,31 +346,29 @@ bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder 
 	// Reset the split mask for all bodies in this island
 	Body const * const *bodies = inBodyManager.GetBodies().data();
 	for (const BodyID *b = bodies_start; b < bodies_end; ++b)
-		mSplitMasks[bodies[b->GetIndex()]->GetIndexInActiveBodiesInternal()] = 0;
+	{
+		const Body *body = bodies[b->GetIndex()];
+		mSplitMasks[body->GetIndexInActiveBodiesInternal()] = 0;
+		if (body->IsDynamic())
+			ioStepsCalculator(body->GetMotionPropertiesUnchecked());
+	}
 
 	// Count the number of contacts and constraints per split
 	uint num_contacts_in_split[cNumSplits] = { };
 	uint num_constraints_in_split[cNumSplits] = { };
 
 	// Get space to store split indices
-	uint offset = mContactAndConstraintsNextFree.fetch_add(island_size, memory_order_relaxed);
+	uint offset = mContactAndConstraintsNextFree.fetch_add(AlignUp(island_size, cSplitAlignment) + cSplitPadding, memory_order_relaxed);
 	uint32 *contact_split_idx = mContactAndConstraintsSplitIdx + offset;
 	uint32 *constraint_split_idx = contact_split_idx + num_contacts_in_island;
 
 	// Assign the contacts to a split
 	uint32 *cur_contact_split_idx = contact_split_idx;
-	for (const uint32 *c = contacts_start; c < contacts_end; ++c)
+	for (const ContactConstraintManager::ContactRecord *c = inContacts, *c_end = inContacts + num_contacts_in_island; c < c_end; ++c)
 	{
-		const Body *body1, *body2;
-		inContactManager.GetAffectedBodies(*c, body1, body2);
-		uint split = AssignSplit(body1, body2);
+		uint split = AssignSplit(c->mActiveIndex1, c->mActiveIndex2);
 		num_contacts_in_split[split]++;
 		*cur_contact_split_idx++ = split;
-
-		if (body1->IsDynamic())
-			ioStepsCalculator(body1->GetMotionPropertiesUnchecked());
-		if (body2->IsDynamic())
-			ioStepsCalculator(body2->GetMotionPropertiesUnchecked());
 	}
 
 	// Assign the constraints to a split
@@ -403,7 +436,7 @@ bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder 
 			constraint_buffer_cur[target_split] = mContactAndConstraintIndices + split.mConstraintBufferBegin;
 
 			// Update offset
-			offset = split.mConstraintBufferEnd;
+			offset = AlignUp(split.mConstraintBufferEnd, cSplitAlignment) + cSplitAlignment;
 		}
 	}
 
@@ -483,6 +516,11 @@ bool LargeIslandSplitter::SplitIsland(uint32 inIslandIndex, const IslandBuilder 
 	}
 #endif // JPH_DEBUG
 #endif // JPH_ENABLE_ASSERTS
+
+	// AxlePhysics: larger batches for larger splits, so that the threads meet less often at the counters
+	splits.mBatchSize = cBatchSize;
+	if (sSwitch(1) > 0)
+		splits.mBatchSize = max(cBatchSize, AlignUp(island_size / (max(splits.mNumSplits, 1U) * uint(sSwitch(1))), cSplitAlignment)); // whole blocks of eight, see GetWideBlock
 
 	// Allow other threads to pick up this split island now
 	splits.StartFirstBatch();

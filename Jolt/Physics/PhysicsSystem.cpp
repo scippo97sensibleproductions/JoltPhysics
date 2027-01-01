@@ -1378,6 +1378,7 @@ void PhysicsSystem::JobFinalizeIslands(PhysicsUpdateContext *ioContext)
 	// Prepare the large island splitter
 	if (mPhysicsSettings.mUseLargeIslandSplitter)
 		mLargeIslandSplitter.Prepare(mIslandBuilder, mBodyManager.GetNumActiveBodies(EBodyType::RigidBody), ioContext->mTempAllocator);
+		mContactManager.PrepareWide(mLargeIslandSplitter.GetNumWideBlocks());
 }
 
 void PhysicsSystem::JobBodySetIslandIndex()
@@ -1414,6 +1415,7 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 	float warm_start_impulse_ratio = mPhysicsSettings.mConstraintWarmStart? (ioStep->mIsFirst? ioContext->mWarmStartImpulseRatio : 1.0f) : 0.0f;
 
 	bool check_islands = true, check_split_islands = mPhysicsSettings.mUseLargeIslandSplitter;
+	LargeIslandSplitter::Waiter waiter;
 	for (;;)
 	{
 		// First try to get work from large islands
@@ -1430,18 +1432,27 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 					uint64 start_tick = GetProcessorTickCount();
 				#endif
 
+					// AxlePhysics: eight contacts at once where no two share a body
+					uint32 wide_block = contacts_begin < contacts_end && LargeIslandSplitter::sSwitch(2) == 0? mLargeIslandSplitter.GetWideBlock(split_island_index, contacts_begin) : uint32(-1);
+
 					if (first_iteration)
 					{
 						// Iteration 0 is used to warm start the batch (we added 1 to the number of iterations in LargeIslandSplitter::SplitIsland)
 						DummyCalculateSolverSteps dummy;
 						ConstraintManager::sWarmStartVelocityConstraints(active_constraints, constraints_begin, constraints_end, warm_start_impulse_ratio, dummy);
-						mContactManager.WarmStartVelocityConstraints(contacts_begin, contacts_end, warm_start_impulse_ratio, dummy);
+						if (wide_block != uint32(-1))
+							mContactManager.WarmStartWide(contacts_begin, contacts_end, wide_block, warm_start_impulse_ratio);
+						else
+							mContactManager.WarmStartVelocityConstraints(contacts_begin, contacts_end, warm_start_impulse_ratio, dummy);
 					}
 					else
 					{
 						// Solve velocity constraints
 						ConstraintManager::sSolveVelocityConstraints(active_constraints, constraints_begin, constraints_end, delta_time);
-						mContactManager.SolveVelocityConstraints(contacts_begin, contacts_end);
+						if (wide_block != uint32(-1))
+							mContactManager.SolveWide(contacts_begin, contacts_end, wide_block);
+						else
+							mContactManager.SolveVelocityConstraints(contacts_begin, contacts_end);
 					}
 
 					// Mark the batch as processed
@@ -1450,12 +1461,19 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 
 					// Save back the lambdas in the contact cache for the warm start of the next physics update
 					if (last_iteration)
-						mContactManager.StoreAppliedImpulses(contacts_begin, contacts_end);
+					{
+						if (wide_block != uint32(-1))
+							mContactManager.StoreWide(contacts_begin, contacts_end, wide_block);
+						else
+							mContactManager.StoreAppliedImpulses(contacts_begin, contacts_end);
+					}
 
 				#ifdef JPH_TRACK_SIMULATION_STATS
 					uint64 num_ticks = GetProcessorTickCount() - start_tick;
 					mIslandBuilder.GetIslandStats(mLargeIslandSplitter.GetIslandIndex(split_island_index)).mVelocityConstraintTicks.fetch_add(num_ticks, memory_order_relaxed);
 				#endif
+
+					waiter.mIdle = 0;
 
 					// We processed work, loop again
 					continue;
@@ -1510,14 +1528,12 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 			uint64 start_tick = GetProcessorTickCount();
 		#endif
 
-			// Convert indices to offsets so that we lose one indirection in the solver. We couldn't do this earlier as we need constraint indices to build islands.
-			mContactManager.ConstraintIdxToConstraintOffset(contacts_begin, contacts_end);
-
 			// Sort constraints to give a deterministic simulation
 			ConstraintManager::sSortConstraints(active_constraints, constraints_begin, constraints_end);
 
-			// Sort contacts to give a deterministic simulation
-			mContactManager.SortContacts(contacts_begin, contacts_end);
+			// Sort contacts to give a deterministic simulation. This also converts indices to offsets so that we lose one indirection in the solver.
+			// We couldn't do this earlier as we need constraint indices to build islands.
+			const ContactConstraintManager::ContactRecord *contact_records = mContactManager.SortContacts(contacts_begin, contacts_end);
 
 			// Split up large islands
 		#ifdef JPH_TRACK_SIMULATION_STATS
@@ -1525,7 +1541,7 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 		#endif
 			CalculateSolverSteps steps_calculator(mPhysicsSettings);
 			if (!mPhysicsSettings.mUseLargeIslandSplitter
-				|| !mLargeIslandSplitter.SplitIsland(island_idx, mIslandBuilder, mBodyManager, mContactManager, active_constraints, steps_calculator))
+				|| !mLargeIslandSplitter.SplitIsland(island_idx, mIslandBuilder, mBodyManager, mContactManager, contact_records, active_constraints, steps_calculator))
 			{
 			#ifdef JPH_TRACK_SIMULATION_STATS
 				is_large_island = false;
@@ -1564,7 +1580,7 @@ void PhysicsSystem::JobSolveVelocityConstraints(PhysicsUpdateContext *ioContext,
 		else if (check_split_islands)
 		{
 			// If there are split islands, but we didn't do any work, give up a time slice
-			std::this_thread::yield();
+			waiter.Wait();
 		}
 		else
 		{
@@ -2546,6 +2562,7 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 	BodiesToSleep bodies_to_sleep(mBodyManager, (BodyID *)JPH_STACK_ALLOC(BodiesToSleep::cBodiesToSleepSize * sizeof(BodyID)));
 
 	bool check_islands = true, check_split_islands = mPhysicsSettings.mUseLargeIslandSplitter;
+	LargeIslandSplitter::Waiter waiter;
 	for (;;)
 	{
 		// First try to get work from large islands
@@ -2564,7 +2581,15 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 
 					// Solve the batch
 					ConstraintManager::sSolvePositionConstraints(active_constraints, constraints_begin, constraints_end, delta_time, baumgarte);
-					mContactManager.SolvePositionConstraints(contacts_begin, contacts_end);
+					if (contacts_begin < contacts_end)
+					{
+						// The batches are the same as in JobSolveVelocityConstraints, so the blocks are too
+						uint32 wide_block = LargeIslandSplitter::sSwitch(2) == 0? mLargeIslandSplitter.GetWideBlock(split_island_index, contacts_begin) : uint32(-1);
+						if (wide_block != uint32(-1))
+							mContactManager.SolvePositionsWide(contacts_begin, contacts_end, wide_block);
+						else
+							mContactManager.SolvePositionConstraints(contacts_begin, contacts_end);
+					}
 
 					// Mark the batch as processed
 					bool last_iteration, final_batch;
@@ -2578,6 +2603,8 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 					uint64 num_ticks = GetProcessorTickCount() - start_tick;
 					mIslandBuilder.GetIslandStats(mLargeIslandSplitter.GetIslandIndex(split_island_index)).mPositionConstraintTicks.fetch_add(num_ticks, memory_order_relaxed);
 				#endif
+
+					waiter.mIdle = 0;
 
 					// We processed work, loop again
 					continue;
@@ -2653,7 +2680,7 @@ void PhysicsSystem::JobSolvePositionConstraints(PhysicsUpdateContext *ioContext,
 		else if (check_split_islands)
 		{
 			// If there are split islands, but we didn't do any work, give up a time slice
-			std::this_thread::yield();
+			waiter.Wait();
 		}
 		else
 		{

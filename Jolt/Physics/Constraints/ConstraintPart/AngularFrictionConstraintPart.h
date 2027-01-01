@@ -17,7 +17,7 @@ class AngularFrictionConstraintPart1 : public ContactConstraintPart1<EMotionType
 template <>
 class AngularFrictionConstraintPart1<EMotionType::Dynamic> : public AngularFrictionConstraintPart1<EMotionType::Static>
 {
-protected:
+public:
 	// Note: Constructor will not be called
 	Float3						mInvI1_Axis;
 };
@@ -30,7 +30,7 @@ class AngularFrictionConstraintPart2
 template <>
 class AngularFrictionConstraintPart2<EMotionType::Dynamic> : public AngularFrictionConstraintPart2<EMotionType::Static>
 {
-protected:
+public:
 	// Note: Constructor will not be called
 	Float3						mInvI2_Axis;
 };
@@ -120,7 +120,7 @@ public:
 		return ApplyVelocityStep(ioAngularVelocity1, ioAngularVelocity2, lambda);
 	}
 
-private:
+public:
 	// Note: Constructor will not be called. This serves as 1 extra float so we can read the previous member using Vec3::sLoadFloat3Unsafe
 	float						mBias;
 };

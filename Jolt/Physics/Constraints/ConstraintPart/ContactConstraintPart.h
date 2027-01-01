@@ -38,7 +38,7 @@ public:
 		return mTotalLambda;
 	}
 
-protected:
+public:
 	// Note: Constructor will not be called
 	float						mEffectiveMass;
 	float						mTotalLambda;
@@ -47,7 +47,7 @@ protected:
 template <>
 class ContactConstraintPart1<EMotionType::Kinematic> : public ContactConstraintPart1<EMotionType::Static>
 {
-protected:
+public:
 	// Note: Constructor will not be called
 	Float3						mR1PlusUxAxis;
 };
@@ -55,7 +55,7 @@ protected:
 template <>
 class ContactConstraintPart1<EMotionType::Dynamic> : public ContactConstraintPart1<EMotionType::Kinematic>
 {
-protected:
+public:
 	// Note: Constructor will not be called
 	Float3						mInvI1_R1PlusUxAxis;
 };
@@ -68,7 +68,7 @@ class ContactConstraintPart2
 template <>
 class ContactConstraintPart2<EMotionType::Kinematic> : public ContactConstraintPart2<EMotionType::Static>
 {
-protected:
+public:
 	// Note: Constructor will not be called
 	Float3						mR2xAxis;
 };
@@ -76,7 +76,7 @@ protected:
 template <>
 class ContactConstraintPart2<EMotionType::Dynamic> : public ContactConstraintPart2<EMotionType::Kinematic>
 {
-protected:
+public:
 	// Note: Constructor will not be called
 	Float3						mInvI2_R2xAxis;
 };
@@ -237,7 +237,7 @@ public:
 		return false;
 	}
 
-private:
+public:
 	// Note: Constructor will not be called. This serves as 1 extra float so we can read the previous member using Vec3::sLoadFloat3Unsafe
 	float						mBias;
 };
