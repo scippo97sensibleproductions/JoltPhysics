@@ -48,15 +48,13 @@ bool NarrowPhaseQuery::CastRay(const RRayCast &inRay, RayCastResult &ioHit, cons
 					// Check body filter again now that we've locked the body
 					if (mBodyFilter.ShouldCollideLocked(body))
 					{
-						// Collect the transformed shape
-						TransformedShape ts = body.GetTransformedShape();
-
-						// Release the lock now, we have all the info we need in the transformed shape
-						lock.ReleaseLock();
-
-						// Do narrow phase collision check
-						if (ts.CastRay(mRay, mHit))
+						// AxlePhysics: a TransformedShape would count a reference to the shape. Bodies share shapes, so that counter moved between
+						// the caches of all threads for every body near a ray. The lock on the body keeps the shape alive here instead.
+						RayCast ray(mRay.Transformed(body.GetInverseCenterOfMassTransform()));
+						if (body.GetShape()->CastRay(ray, SubShapeIDCreator(), mHit))
 						{
+							mHit.mBodyID = inResult.mBodyID;
+
 							// Test that we didn't find a further hit by accident
 							JPH_ASSERT(mHit.mFraction >= 0.0f && mHit.mFraction < GetEarlyOutFraction());
 
